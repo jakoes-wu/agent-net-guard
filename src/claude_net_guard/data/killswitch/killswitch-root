@@ -1,0 +1,1547 @@
+#!/Library/Developer/CommandLineTools/usr/bin/python3 -I
+"""claude 网络闸门 · 整机断网开关（A）的 root 侧程序。
+
+方案：仓库 claude-net-guard 的 docs/feature/feature-killswitch.md §5.1 A。
+
+职责：
+  - 用 macOS 自带 pf 在锚点 com.apple/claude-killswitch 里装一套“除回环、Clash 的 TUN 网卡外，只放行名单地址”的出站规则，
+    Clash 退出或被切成直连时任何程序都出不了公网（看门狗 B 只能事后发现，这里从源头拦）。
+  - 名单 = Clash 节点地址 ∪ route-exclude-address 单主机 ∪ 额外名单启用条目 − 额外名单停用条目，只在用户经 sudo
+    执行 reload 并输入 yes 后更新；clash-verge.yaml 归普通用户可写，claude 会话能改它，所以绝不自动跟随。
+  - 哪个用户的 Clash 配置、输出语言，记在 root 所有的设置文件 /Library/Application Support/claude-net-guard/config.json，
+    只由本程序的 config 子命令写（方案 docs/feature/feature-public-release.md §5.1 B、H）。
+  - 守护进程每 10 s 调 selfcheck：规则被清掉、pf 被关掉时装回，并比对 Clash 名单是否过期（只提醒）。
+
+前置条件：
+  - 安装后位于 /usr/local/libexec/claude-killswitch/（root:wheel 755），由 install-root.sh 复制过去；
+    包里的这份只是安装源，不得以 root 原地执行（安装源归普通用户可写）。
+  - 以 root 运行（sudo）；解释器固定为命令行工具里的 Python（见首行），不用 /usr/bin/python3：
+    它是 xcrun 垫片，会按环境变量 DEVELOPER_DIR 选解释器，-I 管不到。
+  - 只用标准库。启动第一步清空环境变量，外部命令一律写绝对路径、子进程只传固定 PATH。
+
+用法：sudo /usr/local/libexec/claude-killswitch/killswitch-root -h
+"""
+
+import errno
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+# —— 固定路径：全部写死，不用 ~ / $HOME（sudo 可能保留调用者环境，按“会保留”设计）——
+LIBEXEC_DIR = "/usr/local/libexec/claude-killswitch"
+RULES_PATH = LIBEXEC_DIR + "/rules.conf"
+STATE_DIR = "/Library/Application Support/claude-killswitch"   # root 700：意图、名单、令牌、锁
+INTENT_PATH = STATE_DIR + "/intent"
+ALLOW_PATH = STATE_DIR + "/allow.json"
+EXTRA_PATH = STATE_DIR + "/allow-extra.conf"
+TOKEN_PATH = STATE_DIR + "/token"
+LOCK_PATH = STATE_DIR + "/lock"
+EXPECTED_PATH = STATE_DIR + "/expected-rules"      # 装载时记下的期望规则条数
+NOTE_PATH = STATE_DIR + "/selfcheck-note"          # 2b 上次记过日志的原因（每次自检是新进程，去重要落盘）
+SCAN_LAST_PATH = STATE_DIR + "/scan-last"          # 2b 上次扫描的原始结果（连续两次一致才写状态，防读到半份文件误报）
+SCAN_PID_PATH = STATE_DIR + "/scan-pid"            # 2b 读取子进程的 PID（卡住时不再新起，防累积）
+STATUS_PATH = "/var/run/claude-killswitch.status"  # root 写、644，看门狗与 claude-killswitch status 只读
+LOG_PATH = "/var/log/claude-killswitch.log"
+PLIST_PATH = "/Library/LaunchDaemons/com.claude.killswitch.plist"
+LAUNCHD_LABEL = "com.claude.killswitch"
+# 设置文件：哪个用户的 Clash 配置（clash_user / clash_uid / clash_yaml）、看门狗放行的自有服务器（own_servers）、
+# 输出语言（lang）。root:wheel，目录 755、文件 644：看门狗以普通用户身份能读不能写。
+# 运行时不从环境或用户数据库推断用户：用户名由敲 sudo 的人在 config set-clash-user 时当面给出，
+# uid 与家目录只在那一刻查一次、写进本文件，之后只读本文件。
+CONFIG_DIR = "/Library/Application Support/claude-net-guard"
+CONFIG_PATH = CONFIG_DIR + "/config.json"
+CONFIG_MAX_BYTES = 64 * 1024
+CONFIG_OWNER_UID = 0   # 设置目录与文件的属主；只有单测会改成当前用户
+CLASH_YAML_REL = "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
+ID = "/usr/bin/id"
+ANCHOR = "com.apple/claude-killswitch"
+SAFE_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+PFCTL = "/sbin/pfctl"
+LAUNCHCTL = "/bin/launchctl"
+ROUTE = "/sbin/route"
+PS = "/bin/ps"
+
+# 自检探针：发往 TEST-NET-2 的 UDP 9 端口，规则里第一条专门丢它，包计数增加才证明锚点确实被执行（不只是“规则还在”）。
+PROBE_IP = "198.51.100.1"
+PROBE_PORT = 9
+
+YAML_MAX_BYTES = 1024 * 1024
+ALLOW_MAX = 32
+UNLISTED_MAX = 8
+NOTE_MAX_CHARS = 120
+LOCK_WAIT_S = 15.0       # 用户命令等锁上限；自检拿不到锁直接跳过本轮
+SCAN_TIMEOUT_S = 2.0     # 读 clash-verge.yaml 的子进程超时
+CMD_TIMEOUT_S = 10.0     # 单条外部命令超时
+DEVICE_RE = re.compile(r"^utun[0-9]+$")
+
+# unlisted_error 只有这四种固定代码：看门狗按“代码”去重，带变化细节会每次都刷（细节进日志）。
+SCAN_ERR_READ = "read_failed"
+SCAN_ERR_TIMEOUT = "timeout"
+SCAN_ERR_INVALID = "invalid"
+SCAN_ERR_NOT_CONFIGURED = "clash_not_configured"
+
+DEFAULT_EXTRA = (
+    "# claude-killswitch extra allow list: one \"address note\" per line; a line starting with # followed by an address\n"
+    "# is disabled (not allowed even if it is on the Clash direct list).\n"
+    "# Change it only with sudo killswitch-root allow-extra add|enable|disable, then run reload.\n"
+)
+
+# —— 输出语言（方案 §5.1 H）：屏幕输出按 config.json 的 lang（en / zh，缺省英文）；日志与状态文件一律英文或代码 ——
+MSGS = {
+    "usage": ("""Usage: sudo /usr/local/libexec/claude-killswitch/killswitch-root <command>
+
+Killswitch (A): once on, outbound traffic is allowed only on loopback, the Clash TUN device, the addresses on the
+allow list (Clash nodes, the Clash direct list, enabled extra entries), the LAN and basic network traffic. If Clash
+exits or is switched to direct mode, no program can reach the internet.
+
+Commands:
+  on                           turn on (runs reload first when there is no allow list)
+  off                          turn off; the network goes back to normal
+  reload                       rebuild the allow list from the Clash config and the extra list, show the diff,
+                               apply only after you type yes
+  selfcheck                    run one self-check (the daemon runs it every 10 s; you can run it by hand)
+  uninstall                    stop the daemon, turn off, delete every installed file, state and settings
+  allow-extra list             list the extra entries (enabled / disabled, note)
+  allow-extra add IP NOTE      add an enabled entry (for example a VPN server address)
+  allow-extra enable IP        enable an entry
+  allow-extra disable IP       disable an entry
+  config show                  show the settings
+  config set-clash-user USER   use USER's Clash Verge Rev config (required before the first reload)
+  config own-server add IP     allow claude to connect directly to your own server IP (watchdog; the IP must also
+                               be on the Clash route-exclude-address list)
+  config own-server remove IP  remove such a server
+  config set-lang en|zh        output language of this program and of the install hints
+  -h, --help                   show this help
+
+Extra-list edits take effect only after reload. Read-only status (no sudo): claude-killswitch status
+Emergency: sudo pfctl -a com.apple/claude-killswitch -F all
+""", """用法：sudo /usr/local/libexec/claude-killswitch/killswitch-root <子命令>
+
+整机断网开关（A）：打开后，除回环与 Clash 的 TUN 网卡外，只放行名单里的地址（Clash 节点、Clash 直连名单、
+额外名单启用条目）、局域网与基础网络流量，Clash 退出或被切成直连时任何程序都出不了公网。
+
+子命令：
+  on                           打开（名单不存在时先走 reload）
+  off                          关闭，整机网络恢复原状
+  reload                       从 Clash 配置与额外名单重算放行名单，打印差异，输入 yes 才生效
+  selfcheck                    自检一次（守护进程每 10 s 调用，也可手动）
+  uninstall                    停守护进程、关闭、删除全部安装文件、状态与设置
+  allow-extra list             列出额外名单（启用 / 停用、备注）
+  allow-extra add IP 备注      新增启用条目（如 VPN 服务器地址）
+  allow-extra enable IP        启用条目
+  allow-extra disable IP       停用条目
+  config show                  显示设置
+  config set-clash-user 用户名 使用该用户的 Clash Verge Rev 配置（第一次 reload 前必须设置）
+  config own-server add IP     允许 claude 直连自己的服务器（看门狗；该地址还须在 Clash 的
+                               route-exclude-address 里）
+  config own-server remove IP  移除这台服务器
+  config set-lang en|zh        本程序与安装提示的输出语言
+  -h, --help                   显示本帮助
+
+额外名单改完不自动生效，要再运行 reload。状态查看（免 sudo）：claude-killswitch status
+应急：sudo pfctl -a com.apple/claude-killswitch -F all
+"""),
+    # 报错（KillswitchError 的代码）
+    "what.node": ("Clash node server", "节点 server"),
+    "what.exclude": ("route-exclude-address entry", "route-exclude-address 项"),
+    "what.extra_line": ("extra list line {line} address", "额外名单第 {line} 行地址"),
+    "what.address": ("address", "地址"),
+    "what.note": ("note", "备注"),
+    "what.note_line": ("extra list line {line} note", "额外名单第 {line} 行备注"),
+    "ip_not_host": ("{what} is not a single IPv4 host address: {value}", "{what}不是单个 IPv4 主机地址：{value}"),
+    "ip_not_public": ("{what} is not a public address: {value}", "{what}不是公网地址：{value}"),
+    "own_ip_bad": ("not a single public IPv4 / IPv6 address: {value}", "不是单个公网 IPv4 / IPv6 地址：{value}"),
+    "proxies_inline": ("the proxies section uses inline syntax; node addresses cannot be read reliably",
+                       "proxies 段是行内写法，无法可靠读取节点地址"),
+    "proxies_nested": ("proxies section line {line} has a server key at an unknown level (inline or nested)",
+                       "proxies 段第 {line} 行有无法识别层级的 server（行内或嵌套写法）"),
+    "exclude_syntax": ("route-exclude-address syntax not recognised: {value}", "route-exclude-address 写法无法识别：{value}"),
+    "no_nodes": ("no node server found in the proxies section of the Clash config",
+                 "Clash 配置 proxies 段没有读到任何节点 server"),
+    "device_bad": ("tun.device is not a utun device name: {device}", "tun.device 不是 utun 网卡名：{device}"),
+    "extra_dup": ("extra list line {line}: duplicate address {ip}", "额外名单第 {line} 行地址重复：{ip}"),
+    "note_too_long": ("{where} is longer than {max} characters", "{where}超过 {max} 字"),
+    "note_unprintable": ("{where} contains unprintable characters", "{where}含不可打印字符"),
+    "extra_exists": ("{ip} is already on the extra list; use allow-extra enable to enable it",
+                     "额外名单里已有 {ip}，要启用请用 allow-extra enable"),
+    "extra_missing": ("{ip} is not on the extra list; use allow-extra add to add it",
+                      "额外名单里没有 {ip}，要新增请用 allow-extra add"),
+    "allow_too_many": ("the allow list has {n} entries, more than the limit {max}", "放行名单 {n} 条，超过上限 {max}"),
+    "cmd_timeout": ("command timed out: {cmd}", "命令超时：{cmd}"),
+    "cmd_failed": ("command failed ({rc}): {cmd}\n{out}", "命令失败（{rc}）：{cmd}\n{out}"),
+    "state_dir_bad": ("{path} is not a root-owned 700 directory, refusing to continue",
+                      "状态目录 {path} 不是 root 所有的 700 目录，拒绝继续"),
+    "config_dir_bad": ("{path} is not a root-owned directory that only root can write, refusing to continue",
+                       "设置目录 {path} 不是只有 root 能写的 root 目录，拒绝继续"),
+    "config_unsafe": ("the settings file {path} is unsafe or unreadable; fix or delete it first",
+                      "设置文件 {path} 不安全或读不懂，请先修好或删除"),
+    "lock_busy": ("could not get the lock within {secs} s (another killswitch-root is running); try again later",
+                  "{secs} 秒内拿不到锁（另一个 killswitch-root 正在运行），请稍后重试"),
+    "yaml_not_regular": ("clash-verge.yaml is not a regular file", "clash-verge.yaml 不是普通文件"),
+    "yaml_too_big": ("clash-verge.yaml is larger than 1 MiB", "clash-verge.yaml 超过 1 MiB"),
+    "yaml_owner": ("clash-verge.yaml is not a single-link file owned by {user}", "clash-verge.yaml 不是 {user} 所有的单一链接文件"),
+    "clash_not_configured": ("the Clash settings are not configured; run first: sudo {cmd} config set-clash-user <user>",
+                             "Clash 设置未配置，请先运行 sudo {cmd} config set-clash-user <用户名>"),
+    "user_unknown": ("no such user: {user}", "没有这个用户：{user}"),
+    "user_yaml_missing": ("{path} does not exist or is not a regular file owned by {user}; start Clash Verge Rev as that "
+                          "user once, then try again",
+                          "{path} 不存在或不是 {user} 所有的普通文件；先以该用户运行一次 Clash Verge Rev 再试"),
+    "reload_changed": ("the allow list or the extra list changed while waiting for confirmation; run reload again",
+                       "确认期间名单或额外名单被改动，请重新运行 reload"),
+    "on_no_list": ("the allow list was not confirmed; the killswitch was not turned on", "没有确认放行名单，未打开"),
+    "uninstall_flush": ("the anchor rules could not be flushed, uninstall stopped (the daemon is stopped); run "
+                        "sudo pfctl -a {anchor} -F all and uninstall again",
+                        "锚点规则没能清空，已停止卸载（守护进程已停）；可运行 sudo pfctl -a {anchor} -F all 后再卸载"),
+    "allow_extra_sub": ("allow-extra only has list / add / enable / disable, see -h",
+                        "allow-extra 子命令只有 list / add / enable / disable，见 -h"),
+    "allow_extra_usage": ("usage: allow-extra add IP NOTE / allow-extra enable|disable IP",
+                          "用法：allow-extra add IP 备注 / allow-extra enable|disable IP"),
+    "config_usage": ("usage: config show | set-clash-user USER | own-server add|remove IP | set-lang en|zh, see -h",
+                     "用法：config show | set-clash-user 用户名 | own-server add|remove IP | set-lang en|zh，见 -h"),
+    "own_exists": ("{ip} is already on the own-server list", "自有服务器名单里已有 {ip}"),
+    "own_missing": ("{ip} is not on the own-server list", "自有服务器名单里没有 {ip}"),
+    # 屏幕输出
+    "must_root": ("killswitch-root must run as root (sudo), see -h", "killswitch-root 须以 root 运行（sudo），见 -h"),
+    "bad_cmd": ("killswitch-root: unknown command or extra arguments: {args}, see -h",
+                "killswitch-root：未知子命令或多余参数：{args}，见 -h"),
+    "failed": ("Failed: {err}", "失败：{err}"),
+    "interrupted": ("Interrupted.", "已中断。"),
+    "src.node": ("Clash node", "节点"),
+    "src.clash_direct": ("Clash direct list", "Clash 直连"),
+    "src.extra": ("extra list: {note}", "额外名单：{note}"),
+    "no_note": ("no note", "无备注"),
+    "plan_head": ("Allow list ({n} entries):", "放行名单（{n} 条）："),
+    "plan_added": ("   <- added", "   ← 新增"),
+    "plan_removed": ("<- removed", "← 删除"),
+    "plan_blocked": ("blocked by a disabled entry (source: {src})", "被停用条目挡掉（来源：{src}）"),
+    "plan_device": ("TUN device: {device}{old}", "TUN 网卡：{device}{old}"),
+    "plan_device_old": (" (was {device})", "（原为 {device}）"),
+    "paren": (" ({v})", "（{v}）"),
+    "warn": ("Warning: {text}", "警告：{text}"),
+    "warn_disabled_node": ("the disabled entry {ip} is a current Clash node address; that node is unreachable while the "
+                           "killswitch is on", "停用条目 {ip} 是当前 Clash 节点地址，A 打开时该节点连不上"),
+    "reload_same": ("The allow list has not changed.", "名单没有变化。"),
+    "reload_sources": ("Only the source notes changed; allow.json was updated (rules not reloaded).",
+                       "名单地址没变，来源说明已更新（未重装规则）。"),
+    "reload_confirm": ("Update the allow list? Type yes to continue: ", "确认更新放行名单？输入 yes 继续："),
+    "reload_cancel": ("Not updated.", "未更新。"),
+    "reload_done": ("Allow list updated ({n} entries).", "已更新放行名单（{n} 条）。"),
+    "on_need_reload": ("There is no allow list yet; running reload first.", "还没有放行名单，先走 reload。"),
+    "on_done": ("Turned on. Self-check: {result}{reason}", "已打开。自检：{result}{reason}"),
+    "on_unlisted": ("Warning: {what} not on the allow list; these addresses are unreachable now. Run sudo {cmd} reload",
+                    "警告：{what} 不在放行名单里，这些地址此刻已连不上；请运行 sudo {cmd} reload"),
+    "on_unlisted_error": ("Clash config: {err}", "Clash 配置：{err}"),
+    "off_done": ("Turned off; the network is back to normal.", "已关闭，整机网络恢复原状。"),
+    "uninstalled": ("Uninstalled: daemon, rules, state, settings and installed files were removed.",
+                    "已卸载：守护进程、规则、状态、设置与安装文件均已删除。"),
+    "extra_empty": ("The extra list is empty.", "额外名单为空。"),
+    "extra_on": ("on", "启用"),
+    "extra_off": ("off", "停用"),
+    "extra_done.add": ("Added. Run sudo {cmd} reload to apply.", "已新增。请运行 sudo {cmd} reload 生效。"),
+    "extra_done.enable": ("Enabled. Run sudo {cmd} reload to apply.", "已启用。请运行 sudo {cmd} reload 生效。"),
+    "extra_done.disable": ("Disabled. Run sudo {cmd} reload to apply.", "已停用。请运行 sudo {cmd} reload 生效。"),
+    "config_saved": ("Settings saved.", "设置已保存。"),
+    "config_clash_hint": ("Run sudo {cmd} reload to rebuild the allow list from this Clash config.",
+                          "请运行 sudo {cmd} reload 按这份 Clash 配置重算放行名单。"),
+    "config_own_hint": ("Running watchdogs re-read this on every check; the address must also be on the Clash "
+                        "route-exclude-address list.",
+                        "运行中的看门狗每轮都会重读；该地址还须在 Clash 的 route-exclude-address 里才放行。"),
+    # 状态文件里的原因代码（显示用；与 claude-killswitch status 的同名条目一致）
+    "ks.no_allow_list": ("no allow list", "没有放行名单"),
+    "ks.pf_disabled": ("pf is disabled", "pf 未启用"),
+    "ks.anchor_missing": ('the main ruleset lacks anchor "com.apple/*"', '主规则集缺 anchor "com.apple/*"'),
+    "ks.rule_count_mismatch": ("anchor rule count does not match", "锚点规则条数与期望不符"),
+    "ks.table_count_mismatch": ("ks_allow table size does not match the allow list", "ks_allow 表条数与名单不符"),
+    "ks.probe_unreadable": ("cannot read the probe rule counter", "读不到探针规则计数"),
+    "ks.probe_not_counted": ("the probe packet was not counted by the anchor rule (the anchor may not be evaluated)",
+                             "探针包未被锚点规则计数（锚点可能未被求值）"),
+    "ks.read_failed": ("read failed", "读取失败"),
+    "ks.timeout": ("read timed out", "读取超时"),
+    "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),
+    "ks.clash_not_configured": ("not configured", "未配置"),
+    # _scan-clash 的 detail 代码（只进日志，英文；中文仅供完整性）
+    "scan.child_alive": ("the previous reader process has not exited", "上一个读取子进程仍未退出"),
+    "scan.spawn_failed": ("starting the reader process failed: {err}", "起子进程失败：{err}"),
+    "scan.slow": ("not read within {secs} s", "{secs} 秒内未读完"),
+    "scan.bad_output": ("the reader process output is not valid JSON", "子进程输出不是 JSON"),
+}
+
+LANG = "en"   # main() 清空环境后按设置文件的 lang 改写；屏幕输出用它，日志一律英文
+
+
+def msg(key, lang=None, **kw):
+    """按语言取文字。绝不抛异常：出错退回英文，再出错返回 key 加参数（root 程序的报错路径不能被取文字打断）。
+    参数里的 Msg 按同一语言展开。"""
+    lang = lang or LANG
+    try:
+        kw = {k: (v.text(lang) if isinstance(v, Msg) else v) for k, v in kw.items()}
+    except Exception:  # noqa: BLE001
+        pass
+    pair = MSGS.get(key)
+    if pair:
+        for text in ((pair[1], pair[0]) if lang == "zh" else (pair[0],)):
+            try:
+                return text.format(**kw)
+            except Exception:  # noqa: BLE001
+                continue
+    return "{} {}".format(key, " ".join("{}={}".format(k, v) for k, v in sorted(kw.items())))
+
+
+class Msg(object):
+    """代码 + 参数。text() 用屏幕语言，str() 为英文（日志）。"""
+
+    def __init__(self, code, **args):
+        self.code = code
+        self.args = args
+
+    def text(self, lang=None):
+        return msg(self.code, lang, **self.args)
+
+    def __str__(self):
+        return self.text("en")
+
+    def as_dict(self):
+        """写进 _scan-clash 输出的 detail：{"code", "args"}，参数里的 Msg 先展开成英文。"""
+        return {"code": self.code, "args": {k: str(v) for k, v in self.args.items()}}
+
+ROOT_CMD = LIBEXEC_DIR + "/killswitch-root"
+
+
+class KillswitchError(Exception):
+    """用户可读的失败原因（代码 + 参数）；命令入口按屏幕语言打印、日志写英文，退出码 1。"""
+
+    def __init__(self, code, **args):
+        self.msg = Msg(code, **args)
+        Exception.__init__(self, str(self.msg))
+
+    @property
+    def code(self):
+        return self.msg.code
+
+    def text(self):
+        return self.msg.text()
+
+
+# ———————————————————————— 纯函数：解析、校验、合并、规则生成（tests/test_killswitch.py 免 sudo 测这些）————————————————————————
+
+def validate_host_ip(raw, what):
+    """把名单项规整成单个公网 IPv4 字符串；不合格抛 KillswitchError。
+
+    只接受裸地址或 /32：网段（如 0.0.0.0/1）放进 pf 表等于放行一大片，域名无法写进规则，私网 / 保留 / 组播
+    已由 <ks_lan> 处理或根本不该出现。what 是一条 Msg，用于报错说明来源（如“节点 server”）。
+    """
+    value = raw.strip().strip("'\"")
+    host = value[:-3] if value.endswith("/32") else value
+    try:
+        addr = ipaddress.IPv4Address(host)
+    except ValueError:
+        raise KillswitchError("ip_not_host", what=what, value=value)
+    if not addr.is_global or addr.is_multicast:
+        raise KillswitchError("ip_not_public", what=what, value=value)
+    return str(addr)
+
+
+def validate_own_server(raw):
+    """自有服务器地址：单个公网 IPv4 或 IPv6（看门狗按地址比对，不进 pf 规则）；不合格抛 KillswitchError。"""
+    value = raw.strip()
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        raise KillswitchError("own_ip_bad", value=value)
+    if not addr.is_global or addr.is_multicast:
+        raise KillswitchError("own_ip_bad", value=value)
+    return str(addr)
+
+
+def _top_level_key(line):
+    """行首无缩进的 `key:` 返回 key，否则 None（用来按顶层段切分 YAML）。"""
+    m = re.match(r"^([A-Za-z0-9_.-]+):(\s|$)", line)
+    return m.group(1) if m else None
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def parse_clash_yaml(text):
+    """从 clash-verge.yaml 文本里只取三样：proxies 段各项的 server、tun 段的 route-exclude-address 列表与 device。
+
+    返回 (servers, excludes, device)，servers / excludes 为原始字符串列表（未校验），device 可能为 None。
+    没有 PyYAML，用逐行状态机：其它顶层段（尤其 dns 段 fallback-filter.ipcidr 里的 240.0.0.0/4、0.0.0.0/32）一律不读。
+    键名按完整匹配：真实文件 proxies 段里与 server 同缩进的 servername（TLS 名）不能被当成 server。
+    """
+    servers, excludes, device = [], [], None
+    section = None
+    exclude_indent = None   # 正在读 route-exclude-address 列表时为该键的缩进，否则 None
+    dash_indent = None      # proxies 段节点列表项“- ”的缩进（取第一个节点）
+    key_col = None          # 当前节点的键所在列：只有这一列的 server: 才是节点地址
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        top = _top_level_key(line)
+        if top is not None:
+            section, exclude_indent, dash_indent, key_col = top, None, None, None
+            if top == "proxies" and line.split(":", 1)[1].strip() not in ("", "[]"):
+                raise KillswitchError("proxies_inline")
+            continue
+        if section == "proxies":
+            # 行内节点（- {name: a, server: …}）或 plugin-opts 这类嵌套键下的 server: 不能静默跳过或误收：
+            # 漏一个节点，A 打开后它连不上且 2b 用同一解析也不会提醒；多收一个，就把非节点地址当节点放行。
+            item = re.match(r"^(\s*)-\s+(.*)$", line)
+            if item and (dash_indent is None or len(item.group(1)) == dash_indent):
+                dash_indent = len(item.group(1))
+                key_col = item.start(2)
+                body = item.group(2)
+            else:
+                body = line.strip() if _indent(line) == key_col else None
+            if body is not None:
+                m = re.match(r"^([\"']?)server\1:\s*(.*?)\s*$", body)
+                if m:
+                    servers.append(m.group(2))
+                    continue
+            if re.search(r"(^|[\s{,\"'])server[\"']?\s*:", line):
+                # 只报行号：节点行里常有 password / uuid，报错会进 reload 终端和 root 日志，不能带出行内容。
+                raise KillswitchError("proxies_nested", line=lineno)
+        elif section == "tun":
+            ind = _indent(line)
+            item = re.match(r"^\s*-\s+(.*?)\s*$", line)
+            if exclude_indent is not None:
+                # YAML 允许列表项与键同缩进；遇到不是列表项、缩进又不深于键的行，说明这个键结束了。
+                if item and ind >= exclude_indent:
+                    excludes.append(item.group(1))
+                    continue
+                exclude_indent = None
+            m = re.match(r"^\s*route-exclude-address:\s*(.*?)\s*$", line)
+            if m:
+                inline = m.group(1)
+                if inline.startswith("[") and inline.endswith("]"):
+                    excludes.extend(p.strip() for p in inline[1:-1].split(",") if p.strip())
+                elif inline:
+                    raise KillswitchError("exclude_syntax", value=inline[:60])
+                else:
+                    exclude_indent = ind
+                continue
+            m = re.match(r"^\s*device:\s*(.*?)\s*$", line)
+            if m and ind <= 2:
+                device = m.group(1).strip("'\"")
+    return servers, excludes, device
+
+
+def validate_clash(servers, excludes, device):
+    """校验 parse_clash_yaml 的结果，返回 (nodes, excludes) 两个去重保序的公网地址列表；任一项不合格抛 KillswitchError。
+
+    节点出现域名一律报错不跳过：跳过意味着 A 打开后这个节点连不上而没人知道。
+    device 须匹配 ^utun[0-9]+$，它会原样拼进 pf 规则。
+    """
+    nodes = _dedup(validate_host_ip(s, Msg("what.node")) for s in servers)
+    if not nodes:
+        # 一个节点都没读到多半是配置格式变了；照样生效会让 A 打开后 Clash 连不上任何节点、整机断网。
+        raise KillswitchError("no_nodes")
+    excl = _dedup(validate_host_ip(e, Msg("what.exclude")) for e in excludes)
+    if not device or not DEVICE_RE.match(device):
+        raise KillswitchError("device_bad", device=device)
+    return nodes, excl
+
+
+def _dedup(items):
+    seen, out = set(), []
+    for it in items:
+        if it not in seen:
+            seen.add(it)
+            out.append(it)
+    return out
+
+
+def parse_extra(text):
+    """解析额外名单，返回条目列表 [{"ip", "enabled", "note", "line"}]（line 为 0 起的行号，改写时定位用）。
+
+    每行“地址 备注”为启用；行首 # 后（可隔空格）紧跟 IPv4 的为停用；其余 # 行是注释；空行忽略。
+    任一行不合格整体抛 KillswitchError：额外名单直接决定放行范围，不能“跳过坏行”带病生效。
+    """
+    entries, seen = [], set()
+    for idx, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        enabled = True
+        body = stripped
+        if stripped.startswith("#"):
+            body = stripped[1:].lstrip()
+            if not re.match(r"^\d{1,3}(\.\d{1,3}){3}(/32)?(\s|$)", body):
+                continue   # 普通注释
+            enabled = False
+        parts = body.split(None, 1)
+        ip = validate_host_ip(parts[0], Msg("what.extra_line", line=idx + 1))
+        note = parts[1].strip() if len(parts) > 1 else ""
+        _check_note(note, idx + 1)
+        if ip in seen:
+            raise KillswitchError("extra_dup", line=idx + 1, ip=ip)
+        seen.add(ip)
+        entries.append({"ip": ip, "enabled": enabled, "note": note, "line": idx})
+    return entries
+
+
+def _check_note(note, lineno):
+    """备注只允许可打印字符、不超过 NOTE_MAX_CHARS 字；lineno 为 None 表示新增条目的备注。"""
+    where = Msg("what.note") if lineno is None else Msg("what.note_line", line=lineno)
+    if len(note) > NOTE_MAX_CHARS:
+        raise KillswitchError("note_too_long", where=where, max=NOTE_MAX_CHARS)
+    if any(not ch.isprintable() for ch in note):
+        raise KillswitchError("note_unprintable", where=where)
+
+
+def extra_add(text, ip, note):
+    """在额外名单末尾追加一条启用条目，返回新文本；地址已存在（无论启用停用）报错。其它行原样保留。"""
+    ip = validate_host_ip(ip, Msg("what.address"))
+    note = note.strip()
+    _check_note(note, None)
+    if any(e["ip"] == ip for e in parse_extra(text)):
+        raise KillswitchError("extra_exists", ip=ip)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + ip + (" " + note if note else "") + "\n"
+
+
+def extra_set_enabled(text, ip, enabled):
+    """把额外名单里 ip 那一行改成启用（去掉行首 #）或停用（加上 #），返回新文本；其它行原样保留，地址不存在报错。"""
+    ip = validate_host_ip(ip, Msg("what.address"))
+    lines = text.splitlines(True)
+    for e in parse_extra(text):
+        if e["ip"] != ip:
+            continue
+        old = lines[e["line"]]
+        newline = "\n" if old.endswith("\n") else ""
+        body = old.strip()
+        if body.startswith("#"):
+            body = body[1:].lstrip()
+        lines[e["line"]] = (body if enabled else "#" + body) + newline
+        return "".join(lines)
+    raise KillswitchError("extra_missing", ip=ip)
+
+
+def merge_allow(nodes, excludes, extra_entries):
+    """按 §5.1 合并规则算放行名单。
+
+    返回 (allow, blocked, warnings)：
+      allow    —— {ip: 来源}，来源为 {"kind": "node" | "clash_direct" | "extra", "note": 备注}（存代码不存文字，
+                  显示时再按语言翻译），按插入顺序：节点 → Clash 直连 → 额外名单启用条目；
+      blocked  —— 被停用条目挡掉的 Clash 地址 [(ip, 来源)]；
+      warnings —— 需要提醒用户的话（Msg；停用的恰好是当前节点地址时，A 打开后该节点连不上）。
+    总数超过 ALLOW_MAX 抛 KillswitchError（名单异常膨胀多半是配置被改坏了）。
+    """
+    disabled = {e["ip"]: e for e in extra_entries if not e["enabled"]}
+    allow, blocked, warnings = {}, [], []
+    pairs = [(n, {"kind": "node", "note": ""}) for n in nodes] + \
+        [(x, {"kind": "clash_direct", "note": ""}) for x in excludes]
+    for ip, src in pairs:
+        if ip in disabled:
+            blocked.append((ip, src))
+            if src["kind"] == "node":
+                warnings.append(Msg("warn_disabled_node", ip=ip))
+            continue
+        allow.setdefault(ip, src)
+    for e in extra_entries:
+        if e["enabled"]:
+            allow.setdefault(e["ip"], {"kind": "extra", "note": e["note"]})
+    if len(allow) > ALLOW_MAX:
+        raise KillswitchError("allow_too_many", n=len(allow), max=ALLOW_MAX)
+    return allow, blocked, warnings
+
+
+def compute_unlisted(nodes, excludes, allow_ips, extra_entries):
+    """Clash 名单里既不在放行名单、也不是停用条目的地址，升序、最多 UNLISTED_MAX 个（只用于提醒）。"""
+    disabled = {e["ip"] for e in extra_entries if not e["enabled"]}
+    allowed = set(allow_ips)
+    missing = {ip for ip in list(nodes) + list(excludes) if ip not in allowed and ip not in disabled}
+    return sorted(missing, key=lambda s: ipaddress.IPv4Address(s))[:UNLISTED_MAX]
+
+
+def compute_extra_pending(extra_entries, allow_ips):
+    """额外名单改了还没 reload：启用条目不在放行名单里，或停用条目还在放行名单里。"""
+    allowed = set(allow_ips)
+    return any((e["ip"] in allowed) != e["enabled"] for e in extra_entries)
+
+
+def allow_entries(data):
+    """把 allow.json 的内容转成 [{"ip", "source"}]，写进状态文件供免 sudo 的 claude-killswitch list 显示。
+
+    形状不对（None、缺 ips、ips 不是列表）一律返回空列表：它只用于显示，不能因为它让自检写不出状态。
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("ips"), list):
+        return []
+    sources = data.get("sources") if isinstance(data.get("sources"), dict) else {}
+    return [{"ip": str(ip), "source": _source_field(sources.get(ip, ""))} for ip in data["ips"][:ALLOW_MAX]]
+
+
+def _source_field(src):
+    """新格式（字典）只保留 kind / note 两个字符串字段原样传；旧格式（中文说明字符串）原样传字符串。"""
+    if isinstance(src, dict):
+        return {"kind": str(src.get("kind", "")), "note": str(src.get("note", ""))}
+    return str(src)
+
+
+def source_text(src):
+    """来源按屏幕语言显示：新格式按 kind 翻译、备注原样；旧格式字符串原样显示。"""
+    if not isinstance(src, dict):
+        return str(src)
+    kind = src.get("kind")
+    if kind == "node":
+        return msg("src.node")
+    if kind == "clash_direct":
+        return msg("src.clash_direct")
+    if kind == "extra":
+        return msg("src.extra", note=src.get("note") or msg("no_note"))
+    return str(kind)
+
+
+def render_rules(device, allow_ips):
+    """生成锚点规则文本（§5.1 A 规则）。device 不合格抛 KillswitchError：它原样进规则，不能让任意字符串拼进 pf。
+
+    第一条是自检探针；quick 保证命中即止（子锚点里的 quick 结束整个规则集，2026-12-12 已核）。回环一条不建状态，原因见该行注释。IPv6 放行写成表 <ks_v6_ok>：`to ! { … }` 在本机 pfctl 报语法错误（已核）。
+    """
+    if not device or not DEVICE_RE.match(device):
+        raise KillswitchError("device_bad", device=device)
+    allow = ", ".join(allow_ips)
+    return "\n".join([
+        "table <ks_lan>     const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }",
+        "table <ks_v6_ok>   const { fe80::/10, ff00::/8 }",
+        "table <ks_allow>   const { " + allow + " }",
+        "block drop out quick inet proto udp to {} port {}".format(PROBE_IP, PROBE_PORT),
+        # 回环必须 no state：2026-12-12 实测 keep state 下连 127.0.0.1 的 Clash 代理端口 7900–7904 均 2 s 超时，
+        # no state 下 0.03 s 连通。原因推断为同一个包先“出”后“进”lo0、“进”的一次被判状态不符丢弃（未读 pf 源码或抓包证实）。
+        "pass  out quick on lo0 no state",
+        "pass  out quick on " + device,
+        "pass  out quick inet proto udp from any port 68 to any port 67",
+        "pass  out quick inet to <ks_lan>",
+        "pass  out quick inet to <ks_allow>",
+        "pass  out quick inet6 to <ks_v6_ok>",
+        "block drop out quick inet all",
+        "block drop out quick inet6 all",
+        "",
+    ])
+
+
+def unlisted_from_scan(scan, allow_ips, extra_entries):
+    """把一次扫描结果（_scan-clash 的 JSON）换算成状态字段 (unlisted, unlisted_error)。"""
+    if scan.get("error"):
+        return [], scan["error"]
+    return compute_unlisted(scan.get("nodes", []), scan.get("excludes", []), allow_ips, extra_entries), ""
+
+
+# ———————————————————————— 文件与外部命令 ————————————————————————
+
+def log(text):
+    """追加一行到 /var/log/claude-killswitch.log（一律英文）；日志失败不影响主流程。"""
+    line = "{} [claude-killswitch] {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), text)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
+def atomic_write(path, data, mode):
+    """写临时文件 → fsync → 原子改名 → fsync 所在目录。断电后要么是旧内容、要么是新内容，不会是半份。"""
+    d = os.path.dirname(path)
+    tmp = "{}.tmp.{}".format(path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        os.write(fd, data.encode("utf-8") if isinstance(data, str) else data)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+    dfd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def read_text(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return default
+
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def run(cmd, check=False):
+    """以固定环境运行外部命令，返回 (退出码, 标准输出 + 标准错误)。超时按失败处理（退出码 -1）。"""
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=SAFE_ENV,
+                           timeout=CMD_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise KillswitchError("cmd_timeout", cmd=" ".join(cmd))
+        return -1, ""
+    out = p.stdout.decode("utf-8", "replace")
+    if check and p.returncode != 0:
+        raise KillswitchError("cmd_failed", rc=p.returncode, cmd=" ".join(cmd), out=out.strip()[:500])
+    return p.returncode, out
+
+
+def ensure_state_dir():
+    """状态目录须 root 所有、700；不存在就建。属主不对拒绝继续（目录被别人抢先建过就不可信）。"""
+    try:
+        os.mkdir(STATE_DIR, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(STATE_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o077):
+        raise KillswitchError("state_dir_bad", path=STATE_DIR)
+
+
+# ———————————————————————— 设置文件 config.json（方案 §5.1 B）————————————————————————
+
+def _config_safe(path):
+    """path 须存在、root 所有、组和其他人不可写、不是符号链接；返回 "ok" / "missing" / "unsafe"。"""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unsafe"
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != CONFIG_OWNER_UID or st.st_mode & 0o022:
+        return "unsafe"
+    return "ok"
+
+
+def read_config():
+    """读设置文件，返回 (字典, 状态)：状态 ok / missing（目录或文件不存在）/ invalid（不安全或读不懂，字典为空）。"""
+    for path in (CONFIG_DIR, CONFIG_PATH):
+        state = _config_safe(path)
+        if state != "ok":
+            return {}, ("missing" if state == "missing" else "invalid")
+    try:
+        with open(CONFIG_PATH, "rb") as fh:
+            raw = fh.read(CONFIG_MAX_BYTES + 1)
+        if len(raw) > CONFIG_MAX_BYTES:
+            return {}, "invalid"
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return {}, "invalid"
+    return (data, "ok") if isinstance(data, dict) else ({}, "invalid")
+
+
+def clash_config_state(cfg=None, state=None):
+    """状态字段 clash_config：ok / missing / invalid。字段缺失算 missing，字段类型不对或文件不安全算 invalid。"""
+    if cfg is None:
+        cfg, state = read_config()
+    if state != "ok":
+        return state
+    yaml, uid = cfg.get("clash_yaml"), cfg.get("clash_uid")
+    if yaml is None or uid is None:
+        return "missing"
+    if not isinstance(yaml, str) or not yaml.startswith("/") or isinstance(uid, bool) or not isinstance(uid, int):
+        return "invalid"
+    return "ok"
+
+
+def clash_settings():
+    """返回 (clash-verge.yaml 路径, 属主 uid, 用户名)；未配置或设置文件不合格抛 clash_not_configured。"""
+    cfg, state = read_config()
+    if clash_config_state(cfg, state) != "ok":
+        raise KillswitchError("clash_not_configured", cmd=ROOT_CMD)
+    return cfg["clash_yaml"], cfg["clash_uid"], str(cfg.get("clash_user") or cfg["clash_uid"])
+
+
+def config_lang():
+    """屏幕语言：设置文件 lang 为 zh 时中文，其余（含读不到、不安全）一律英文，且不影响 clash_config 判定。"""
+    cfg, state = read_config()
+    return "zh" if state == "ok" and cfg.get("lang") == "zh" else "en"
+
+
+def _update_config(change):
+    """锁内调用：读全文 → change(字典) 只改自己负责的字段 → 原子写；不认识的字段原样保留。
+    目录不存在时建成 root:wheel 755（正常由 install-root.sh 建）；目录或文件不安全时拒绝，不覆盖。"""
+    if _config_safe(CONFIG_DIR) == "missing":
+        os.mkdir(CONFIG_DIR, 0o755)
+        if os.geteuid() == 0:
+            os.chown(CONFIG_DIR, 0, 0)   # root:wheel，与 install-root.sh 建的一致（单测以普通用户运行时跳过）
+        os.chmod(CONFIG_DIR, 0o755)
+    if _config_safe(CONFIG_DIR) != "ok" or not stat.S_ISDIR(os.lstat(CONFIG_DIR).st_mode):
+        raise KillswitchError("config_dir_bad", path=CONFIG_DIR)
+    cfg, state = read_config()
+    if state == "invalid":
+        raise KillswitchError("config_unsafe", path=CONFIG_PATH)
+    change(cfg)
+    atomic_write(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=1, sort_keys=True) + "\n", 0o644)
+    return cfg
+
+
+class Lock:
+    """子命令互斥锁（flock 按“打开的文件”计，同一进程再开一次也互斥，所以只在命令入口取一次）。"""
+
+    def __init__(self, wait_s):
+        self.fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    raise
+                time.sleep(0.2)
+
+    def release(self):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def acquire_user_lock():
+    try:
+        return Lock(LOCK_WAIT_S)
+    except BlockingIOError:
+        raise KillswitchError("lock_busy", secs=int(LOCK_WAIT_S))
+
+
+def read_intent():
+    return (read_text(INTENT_PATH, "off") or "off").strip()
+
+
+def load_allow():
+    raw = read_text(ALLOW_PATH)
+    if raw is None:
+        return None
+    data = json.loads(raw)
+    return data
+
+
+def allow_entries_safe():
+    """读 allow.json 并转换；读不到或解析失败返回空列表（开关关着时自检也写名单，不能因坏文件中断）。"""
+    try:
+        return allow_entries(load_allow())
+    except Exception:   # 只用于显示：任何坏文件（含元素不可哈希、嵌套过深）都不能让自检或 off / uninstall 中途停下
+        return []
+
+
+def read_extra_text():
+    """读额外名单原文；不存在时返回默认内容（是否写盘由调用方在锁内决定）。"""
+    text = read_text(EXTRA_PATH)
+    return DEFAULT_EXTRA if text is None else text
+
+
+def ensure_extra_file():
+    """锁内调用：额外名单不存在时写入默认内容（只有注释，不含任何地址）。"""
+    if not os.path.exists(EXTRA_PATH):
+        atomic_write(EXTRA_PATH, DEFAULT_EXTRA, 0o600)
+        log("allow-extra created default")
+
+
+# ———————————————————————— 读 clash-verge.yaml ————————————————————————
+
+def read_clash_text():
+    """安全读取不可信的 clash-verge.yaml（路径与属主取自设置文件）：不跟随最后一级链接、只认普通文件、限 1 MiB。
+    未配置时抛 clash_not_configured。
+
+    O_NONBLOCK 防最后一级被换成 FIFO 时打开就卡住；中间目录可能被换成指向慢速位置的链接，所以调用方
+    （_scan-clash）放在可被 SIGKILL 的子进程里，reload 由用户在场操作。
+    """
+    yaml_path, yaml_uid, yaml_user = clash_settings()
+    fd = os.open(yaml_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise KillswitchError("yaml_not_regular")
+        if st.st_size > YAML_MAX_BYTES:
+            raise KillswitchError("yaml_too_big")
+        # 硬链接可把该用户读不到的文件挂到这个路径下；只认该用户自己的、只有一个名字的文件。
+        if st.st_nlink != 1 or st.st_uid != yaml_uid:
+            raise KillswitchError("yaml_owner", user=yaml_user)
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > YAML_MAX_BYTES:
+                raise KillswitchError("yaml_too_big")
+            chunks.append(b)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def scan_clash_inline():
+    """在当前进程读并校验 Clash 名单，返回 {"nodes", "excludes", "device", "error", "detail"}。
+    error 为固定代码或空；detail 为 {"code", "args"}（只进日志，英文），没有时为空字典。"""
+    try:
+        text = read_clash_text()
+    except KillswitchError as exc:
+        err = SCAN_ERR_NOT_CONFIGURED if exc.code == "clash_not_configured" else SCAN_ERR_READ
+        return {"error": err, "detail": exc.msg.as_dict()}
+    except OSError as exc:
+        return {"error": SCAN_ERR_READ, "detail": {"code": "os_error", "args": {"err": str(exc)[:200]}}}
+    try:
+        servers, excludes, device = parse_clash_yaml(text)
+        nodes, excl = validate_clash(servers, excludes, device)
+    except KillswitchError as exc:
+        return {"error": SCAN_ERR_INVALID, "detail": exc.msg.as_dict()}
+    return {"nodes": nodes, "excludes": excl, "device": device, "error": "", "detail": {}}
+
+
+def _scan_child_alive():
+    """上一个读取子进程是否还活着（PID 文件 + 命令行核对，防 PID 被别的进程复用而误判）。"""
+    raw = read_text(SCAN_PID_PATH)
+    if not raw or not raw.strip().isdigit():
+        return False
+    pid = int(raw.strip())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    _, cmdline = run([PS, "-o", "command=", "-p", str(pid)])
+    return "_scan-clash" in cmdline
+
+
+def scan_clash_child():
+    """自检 2b：在子进程里读 Clash 配置，父进程最多等 SCAN_TIMEOUT_S 秒。
+
+    signal.alarm 打断不了卡在网络卷等处的不可中断等待，子进程保证自检本身不被拖住；超时发 SIGKILL 后不等它退出，
+    按“读取超时”往下走。上一个子进程还活着时不再新起，避免持续卡住时每 10 s 累积一个。
+    """
+    if _scan_child_alive():
+        return {"error": SCAN_ERR_TIMEOUT, "detail": Msg("scan.child_alive").as_dict()}
+    try:
+        p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_scan-clash"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             env=SAFE_ENV)
+    except OSError as exc:
+        return {"error": SCAN_ERR_READ, "detail": Msg("scan.spawn_failed", err=exc).as_dict()}
+    try:
+        atomic_write(SCAN_PID_PATH, str(p.pid), 0o600)
+    except OSError:
+        pass
+    try:
+        out, _ = p.communicate(timeout=SCAN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        return {"error": SCAN_ERR_TIMEOUT, "detail": Msg("scan.slow", secs=SCAN_TIMEOUT_S).as_dict()}
+    try:
+        os.unlink(SCAN_PID_PATH)
+    except OSError:
+        pass
+    try:
+        result = json.loads(out.decode("utf-8"))
+    except ValueError:
+        return {"error": SCAN_ERR_READ, "detail": Msg("scan.bad_output").as_dict()}
+    return result if isinstance(result, dict) else {"error": SCAN_ERR_READ, "detail": Msg("scan.bad_output").as_dict()}
+
+
+# ———————————————————————— pf 操作 ————————————————————————
+
+def expected_rule_count(rules_path):
+    """用 pfctl 解析（不装载）规则文件得到期望条数；装载一律 -o none 关闭优化，避免重排合并后条数对不上。"""
+    _, out = run([PFCTL, "-o", "none", "-nvf", rules_path], check=True)
+    return sum(1 for ln in out.splitlines() if ln.startswith(("pass ", "block ")))
+
+
+def _load_rules(allow):
+    """按 allow.json 生成规则并装进锚点，记下期望条数。不取锁，调用方须已持锁。"""
+    text = render_rules(allow.get("device"), allow.get("ips", []))
+    atomic_write(RULES_PATH, text, 0o644)
+    count = expected_rule_count(RULES_PATH)
+    run([PFCTL, "-o", "none", "-a", ANCHOR, "-f", RULES_PATH], check=True)
+    atomic_write(EXPECTED_PATH, str(count), 0o600)
+    log("rules loaded count={} allow={} device={}".format(count, len(allow.get("ips", [])), allow.get("device")))
+
+
+def _enable_pf():
+    """pfctl -E 取引用令牌并保存（只保存最新的；旧令牌丢失时 off 后 pf 可能仍启用，但锚点已空，对网络无影响）。"""
+    _, out = run([PFCTL, "-E"], check=True)
+    m = re.search(r"Token\s*:\s*(\d+)", out)
+    if m:
+        atomic_write(TOKEN_PATH, m.group(1), 0o600)
+    else:
+        log("pfctl -E printed no token: {}".format(out.strip()[:200]))
+
+
+def pf_enabled():
+    _, out = run([PFCTL, "-s", "info"])
+    return "Status: Enabled" in out
+
+
+def anchor_rule_lines():
+    _, out = run([PFCTL, "-a", ANCHOR, "-s", "rules"])
+    return [ln for ln in out.splitlines() if ln.startswith(("pass ", "block "))]
+
+
+def allow_table_count():
+    _, out = run([PFCTL, "-a", ANCHOR, "-t", "ks_allow", "-T", "show"])
+    # 输出混有标准错误（如 ALTQ 提示），只数能解析成地址的行。
+    count = 0
+    for ln in out.splitlines():
+        try:
+            ipaddress.ip_address(ln.strip())
+            count += 1
+        except ValueError:
+            pass
+    return count
+
+
+def probe_packets():
+    """读探针规则（第一条）的包计数；读不到返回 None。"""
+    _, out = run([PFCTL, "-a", ANCHOR, "-vs", "rules"])
+    lines = out.splitlines()
+    for i, ln in enumerate(lines):
+        if PROBE_IP in ln and ln.startswith("block "):
+            for follow in lines[i + 1:i + 3]:
+                m = re.search(r"Packets:\s*(\d+)", follow)
+                if m:
+                    return int(m.group(1))
+    return None
+
+
+def probe_once():
+    """发一个探针包并确认计数增加。返回 "ok" / "skipped"（没有去往探针地址的路由，包到不了 pf）/ 失败代码
+    probe_unreadable / probe_not_counted（与状态 reason 代码同名）。
+
+    pf 丢包时 sendto 会报错（EHOSTUNREACH / EACCES 之类，以实测为准），所以不按 sendto 的返回判结果，只看计数。
+    """
+    rc, _ = run([ROUTE, "-n", "get", PROBE_IP])
+    if rc != 0:
+        return "skipped"
+    before = probe_packets()
+    if before is None:
+        return "probe_unreadable"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.sendto(b"claude-killswitch-probe", (PROBE_IP, PROBE_PORT))
+    except OSError as exc:
+        if exc.errno in (errno.ENETUNREACH,):
+            return "skipped"
+    finally:
+        s.close()
+    time.sleep(0.2)
+    after = probe_packets()
+    if after is None or after <= before:
+        return "probe_not_counted"
+    return "ok"
+
+
+def check_rules(allow):
+    """意图为 on 时逐项核（§5.1 自检第 2 步），返回 (问题列表 [(代码, 英文细节)], probe)；列表为空表示全部通过。
+    代码进状态文件 reason（显示时翻译），变化的数字只放细节（reason_detail），免得看门狗按代码去重时每次都刷。"""
+    problems = []
+    if not pf_enabled():
+        problems.append(("pf_disabled", ""))
+    _, main_rules = run([PFCTL, "-s", "rules"])
+    if 'anchor "com.apple/*"' not in main_rules:
+        problems.append(("anchor_missing", ""))
+    expected = (read_text(EXPECTED_PATH, "") or "").strip()
+    actual = len(anchor_rule_lines())
+    if not expected.isdigit() or int(expected) != actual:
+        problems.append(("rule_count_mismatch",
+                         "anchor rules {}, expected {}".format(actual, expected or "unknown")))
+    table = allow_table_count()
+    if table != len(allow.get("ips", [])):
+        problems.append(("table_count_mismatch", "table {}, list {}".format(table, len(allow.get("ips", [])))))
+    if not problems:
+        probe = probe_once()
+        if probe not in ("ok", "skipped"):
+            problems.append((probe, ""))
+        return problems, probe
+    return problems, "not_run"
+
+
+def problems_fields(problems):
+    """问题列表 → (reason, reason_detail)：代码用逗号连接，细节用 "; " 连接（英文）。"""
+    return ",".join(c for c, _ in problems), "; ".join(d for _, d in problems if d)
+
+
+def reason_display(reason, detail):
+    """把 reason 代码（逗号连接）翻成屏幕语言并附细节；不认识的值（旧格式）原样显示。"""
+    if not reason:
+        return ""
+    parts = [msg("ks." + c) if ("ks." + c) in MSGS else c for c in str(reason).split(",")]
+    text = ("；" if LANG == "zh" else "; ").join(parts)
+    return text + msg("paren", v=detail) if detail else text
+
+
+# ———————————————————————— 状态文件 ————————————————————————
+
+def read_status():
+    raw = read_text(STATUS_PATH)
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_status(**fields):
+    """整份重写对外状态（看门狗读它判断 A 是否失效 / 名单是否过期，字段见方案 §5.2）。"""
+    data = {
+        "intent": fields.get("intent", "off"),
+        "result": fields.get("result", "off"),
+        "reason": fields.get("reason", ""),
+        "reason_detail": fields.get("reason_detail", ""),
+        "allow_count": fields.get("allow_count", 0),
+        "device": fields.get("device", ""),
+        "unlisted": fields.get("unlisted", []),
+        "unlisted_error": fields.get("unlisted_error", ""),
+        "extra_pending": bool(fields.get("extra_pending", False)),
+        "probe": fields.get("probe", ""),
+        "allow": fields.get("allow", []),   # 当前放行名单（地址 + 来源），开关关着时也写，list 据 intent 标“未生效”
+        # 每次都写（含开关关着的分支）：没有这个字段，状态命令会把它当成旧版 root 程序
+        "clash_config": clash_config_state(),
+        "checked_at": int(time.time()),
+    }
+    atomic_write(STATUS_PATH, json.dumps(data, ensure_ascii=False) + "\n", 0o644)
+    return data
+
+
+def note_once(detail):
+    """2b 的失败细节（{"code", "args"}）同一原因只记一次日志；去重键是排序后的 JSON，存盘因为每次自检是新进程。"""
+    if detail and not isinstance(detail, dict):
+        detail = {"code": "legacy", "args": {"text": str(detail)}}
+    key = json.dumps(detail, sort_keys=True, ensure_ascii=False) if detail else ""
+    last = (read_text(NOTE_PATH, "") or "").strip()
+    if key != last:
+        if detail:
+            text = msg(str(detail.get("code")), "en", **{str(k): v for k, v in (detail.get("args") or {}).items()})
+            log("selfcheck clash-scan: " + text)
+        try:
+            atomic_write(NOTE_PATH, key, 0o600)
+        except OSError:
+            pass
+
+
+def debounce_scan(scan):
+    """连续两次扫描结果相同才采用（Clash Verge 重写文件时可能读到半份）。返回可用的结果或 None（沿用上次状态）。"""
+    key = json.dumps({k: scan.get(k) for k in ("nodes", "excludes", "error")}, sort_keys=True)
+    last = (read_text(SCAN_LAST_PATH, "") or "").strip()
+    try:
+        atomic_write(SCAN_LAST_PATH, key, 0o600)
+    except OSError:
+        pass
+    return scan if key == last else None
+
+
+# ———————————————————————— 子命令实现（_ 开头的不取锁，调用方须已持锁）————————————————————————
+
+def _plan_reload(allow_old):
+    """reload 第 1–3 步：读 Clash 配置与额外名单、校验、合并、打印差异。
+    返回 (新 allow 数据, 额外名单原文, 地址或网卡是否有变化, 来源说明是否有变化)。"""
+    text = read_clash_text()
+    servers, excludes, device = parse_clash_yaml(text)
+    nodes, excl = validate_clash(servers, excludes, device)
+    extra_text = read_extra_text()
+    entries = parse_extra(extra_text)
+    allow, blocked, warnings = merge_allow(nodes, excl, entries)
+    old_ips = set((allow_old or {}).get("ips", []))
+    new_ips = list(allow.keys())
+    added = [ip for ip in new_ips if ip not in old_ips]
+    removed = sorted(old_ips - set(new_ips))
+    old_dev = (allow_old or {}).get("device")
+    print(msg("plan_head", n=len(new_ips)))
+    for ip in new_ips:
+        print("  {:<16} {}{}".format(ip, source_text(allow[ip]), msg("plan_added") if ip in added else ""))
+    for ip in removed:
+        print("  {:<16} {}".format(ip, msg("plan_removed")))
+    for ip, src in blocked:
+        print("  {:<16} {}".format(ip, msg("plan_blocked", src=source_text(src))))
+    print(msg("plan_device", device=device,
+              old="" if old_dev in (None, device) else msg("plan_device_old", device=old_dev)))
+    for w in warnings:
+        print(msg("warn", text=w))
+    data = {"ips": new_ips, "device": device, "sources": allow}
+    changed = bool(added or removed or old_dev != device)
+    # 旧格式（中文字符串）或备注改动：地址没变也要换成新来源说明（方案 §5.1 H“兼容”）
+    sources_changed = (allow_old or {}).get("sources") != allow
+    return data, extra_text, changed, sources_changed
+
+
+def cmd_reload(interactive=True):
+    """reload：解析、比较、等用户确认都在锁外（免得停在确认提示时长时间持锁、自检跳过、checked_at 陈旧误报）；
+    确认后取锁，核对 allow.json 与 allow-extra.conf 在此期间都没变（比字节，不比修改时间），再写入并按需重装规则。"""
+    ensure_state_dir()
+    try:
+        clash_settings()
+    except KillswitchError as exc:
+        # 未配置时已装载的规则和名单都不动，退出码 2 与“用法不对”同档：要用户先做一步设置
+        print(exc.text(), file=sys.stderr)
+        log("reload refused: " + str(exc))
+        return 2
+    allow_before = read_bytes(ALLOW_PATH)
+    extra_before = read_bytes(EXTRA_PATH)
+    data, _, changed, sources_changed = _plan_reload(json.loads(allow_before) if allow_before else None)
+    if not changed and allow_before is not None:
+        if not sources_changed:
+            print(msg("reload_same"))
+            return 0
+        # 放行地址与网卡都没变，只有来源说明不同：不问 yes、不重装规则，核对文件没被改动后只重写 allow.json
+        lock = acquire_user_lock()
+        try:
+            if read_bytes(ALLOW_PATH) != allow_before or read_bytes(EXTRA_PATH) != extra_before:
+                raise KillswitchError("reload_changed")
+            _write_allow(data)
+        finally:
+            lock.release()
+        print(msg("reload_sources"))
+        return 0
+    if interactive:
+        answer = input(msg("reload_confirm")).strip()
+        if answer != "yes":
+            print(msg("reload_cancel"))
+            return 1
+    lock = acquire_user_lock()
+    try:
+        if read_bytes(ALLOW_PATH) != allow_before or read_bytes(EXTRA_PATH) != extra_before:
+            raise KillswitchError("reload_changed")
+        ensure_extra_file()
+        _write_allow(data)
+        if read_intent() == "on":
+            _load_rules(data)
+        print(msg("reload_done", n=len(data["ips"])))
+    finally:
+        lock.release()
+    return 0
+
+
+def _write_allow(data):
+    atomic_write(ALLOW_PATH, json.dumps(data, ensure_ascii=False, indent=1) + "\n", 0o600)
+    log("allow updated count={} device={} ips={}".format(len(data["ips"]), data["device"], ",".join(data["ips"])))
+
+
+def cmd_on():
+    ensure_state_dir()
+    if load_allow() is None:
+        print(msg("on_need_reload"))
+        rc = cmd_reload(interactive=True)
+        if rc != 0 or load_allow() is None:
+            raise KillswitchError("on_no_list")
+    scan = scan_clash_child()   # 锁外读，用户在场；结果当场警告用原始值（不经防抖）
+    lock = acquire_user_lock()
+    try:
+        ensure_extra_file()
+        was_on = read_intent() == "on"
+        atomic_write(INTENT_PATH, "on", 0o600)
+        allow = load_allow()
+        try:
+            _load_rules(allow)
+            _enable_pf()
+        except Exception:
+            # 用户看到“失败”会以为没开；意图若留在 on，守护进程 10 s 内会把规则装回、整机被锁。
+            # 原本就开着的不动（守护进程照旧维持），原本关着的回滚到关闭。
+            if not was_on:
+                _off()
+                log("on failed, rolled back to off")
+            raise
+        log("on")
+        status = _selfcheck(scan, debounce=False)
+    finally:
+        lock.release()
+    reason = reason_display(status["reason"], status.get("reason_detail"))
+    print(msg("on_done", result=status["result"], reason=msg("paren", v=reason) if reason else ""))
+    entries = parse_extra(read_extra_text())
+    unlisted, err = unlisted_from_scan(scan, allow.get("ips", []), entries)
+    if unlisted or err:
+        what = ", ".join(unlisted) if unlisted else msg("on_unlisted_error", err=msg("ks." + err))
+        print(msg("on_unlisted", what=what, cmd=ROOT_CMD))
+    return 0
+
+
+def _off():
+    """写意图 off、清空锚点、释放令牌；返回清空锚点是否成功（uninstall 据此决定能否删工具）。"""
+    atomic_write(INTENT_PATH, "off", 0o600)
+    flush_rc, flush_out = run([PFCTL, "-a", ANCHOR, "-F", "all"])
+    if flush_rc != 0:
+        log("off: flushing the anchor failed rc={}: {}".format(flush_rc, flush_out.strip()[:200]))
+    token = (read_text(TOKEN_PATH, "") or "").strip()
+    if token.isdigit():
+        rc, out = run([PFCTL, "-X", token])
+        if rc != 0:
+            log("pfctl -X: invalid token (ignored): {}".format(out.strip()[:200]))
+        try:
+            os.unlink(TOKEN_PATH)
+        except OSError:
+            pass
+    log("off")
+    write_status(intent="off", result="off", allow=allow_entries_safe())
+    return flush_rc == 0 and not anchor_rule_lines()
+
+
+def cmd_off():
+    ensure_state_dir()
+    lock = acquire_user_lock()
+    try:
+        _off()
+    finally:
+        lock.release()
+    print(msg("off_done"))
+    return 0
+
+
+def _selfcheck(scan, debounce):
+    """自检主体（§5.1 自检），不取锁。scan 为本次 2b 的扫描结果（意图为 off 时可为 None）。返回写出的状态。"""
+    intent = read_intent()
+    if intent != "on":
+        if anchor_rule_lines():
+            run([PFCTL, "-a", ANCHOR, "-F", "all"])
+            log("selfcheck intent=off but the anchor had rules; flushed")
+        return write_status(intent="off", result="off", allow=allow_entries_safe())
+    allow = load_allow()
+    if allow is None:
+        log("selfcheck intent=on but there is no allow.json")
+        return write_status(intent="on", result="broken", reason="no_allow_list")
+    entries = []
+    try:
+        entries = parse_extra(read_extra_text())
+    except KillswitchError as exc:
+        log("selfcheck: the extra list is invalid (keeping the current list): {}".format(exc))
+    # 2b：名单过期检查（只提醒）。防抖时本次与上次不同就沿用上次写入的值。
+    prev = read_status()
+    unlisted, unlisted_error = prev.get("unlisted", []), prev.get("unlisted_error", "")
+    if scan is not None:
+        note_once(scan.get("detail") if scan.get("error") else None)
+        usable = debounce_scan(scan) if debounce else scan
+        if usable is not None:
+            unlisted, unlisted_error = unlisted_from_scan(usable, allow.get("ips", []), entries)
+    extra_pending = compute_extra_pending(entries, allow.get("ips", []))
+    problems, probe = check_rules(allow)
+    result, reason, detail = "ok", "", ""
+    was_broken = prev.get("result") == "broken"
+    if problems:
+        if not was_broken:   # 持续 broken 时每 10 s 都会走到这里，只在首次记日志
+            log("selfcheck found problems, reloading: {}".format("; ".join(problems_fields(problems))))
+        try:
+            _load_rules(allow)
+            if not pf_enabled():
+                _enable_pf()
+        except KillswitchError as exc:
+            if not was_broken:
+                log("selfcheck reload failed: {}".format(exc))
+        problems2, probe = check_rules(allow)
+        if problems2:
+            reason, detail = problems_fields(problems2)
+            result = "broken"
+            if not (was_broken and prev.get("reason") == reason and prev.get("reason_detail", "") == detail):
+                log("selfcheck broken: {} ({})".format(reason, detail))
+        else:
+            result = "repaired"
+            log("selfcheck repaired")
+    return write_status(intent="on", result=result, reason=reason, reason_detail=detail,
+                        allow_count=len(allow.get("ips", [])),
+                        device=allow.get("device", ""), unlisted=unlisted, unlisted_error=unlisted_error,
+                        extra_pending=extra_pending, probe=probe, allow=allow_entries(allow))
+
+
+def cmd_selfcheck():
+    """守护进程入口：先不持锁读意图，为 on 才在锁外扫描 Clash 配置；拿不到锁就跳过本轮（避免与用户的 off 打架）。"""
+    ensure_state_dir()
+    scan = scan_clash_child() if read_intent() == "on" else None
+    try:
+        lock = Lock(0)
+    except BlockingIOError:
+        return 0
+    try:
+        status = _selfcheck(scan, debounce=True)
+    finally:
+        lock.release()
+    if sys.stdout.isatty():
+        print(json.dumps(status, ensure_ascii=False))
+    return 0
+
+
+def cmd_uninstall():
+    """先停守护进程（免得卸载途中把规则装回），再关闭、删文件。"""
+    run([LAUNCHCTL, "bootout", "system/" + LAUNCHD_LABEL])
+    if os.path.isdir(STATE_DIR):
+        lock = acquire_user_lock()
+        try:
+            flushed = _off()
+        finally:
+            lock.release()
+        if not flushed:
+            # 规则还在却把工具删了，就只剩应急命令能恢复网络；宁可停在这里让用户看到。
+            raise KillswitchError("uninstall_flush", anchor=ANCHOR)
+    for path in (PLIST_PATH, STATUS_PATH):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    for d in (STATE_DIR, CONFIG_DIR, LIBEXEC_DIR):
+        if os.path.isdir(d):
+            for name in os.listdir(d):
+                os.unlink(os.path.join(d, name))
+            os.rmdir(d)
+    log("uninstalled")
+    print(msg("uninstalled"))
+    return 0
+
+
+def cmd_allow_extra(args):
+    if not args or args[0] not in ("list", "add", "enable", "disable"):
+        raise KillswitchError("allow_extra_sub")
+    ensure_state_dir()
+    sub = args[0]
+    if sub == "list":
+        entries = parse_extra(read_extra_text())
+        if not entries:
+            print(msg("extra_empty"))
+        for e in entries:
+            print("{:<4} {:<16} {}".format(msg("extra_on") if e["enabled"] else msg("extra_off"), e["ip"], e["note"]))
+        return 0
+    if (sub == "add" and len(args) < 2) or (sub != "add" and len(args) != 2):
+        raise KillswitchError("allow_extra_usage")
+    lock = acquire_user_lock()
+    try:
+        text = read_extra_text()
+        if sub == "add":
+            new = extra_add(text, args[1], " ".join(args[2:]))
+        else:
+            new = extra_set_enabled(text, args[1], sub == "enable")
+        parse_extra(new)   # 改写结果必须仍然合格
+        atomic_write(EXTRA_PATH, new, 0o600)
+        log("allow-extra {} {}".format(sub, args[1]))
+    finally:
+        lock.release()
+    print(msg("extra_done." + sub, cmd=ROOT_CMD))
+    return 0
+
+
+def _lookup_user(user):
+    """用 /usr/bin/id 取 uid、用 pwd 取家目录（两者 uid 须一致）；查不到抛 user_unknown。只在 set-clash-user 时调用一次。"""
+    import pwd
+    rc, out = run([ID, "-u", "--", user])
+    if rc != 0 or not out.strip().isdigit():
+        raise KillswitchError("user_unknown", user=user)
+    uid = int(out.strip())
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        raise KillswitchError("user_unknown", user=user)
+    if pw.pw_uid != uid or not pw.pw_dir.startswith("/"):
+        raise KillswitchError("user_unknown", user=user)
+    return uid, pw.pw_dir
+
+
+def cmd_config(args):
+    """config 子命令：show / set-clash-user / own-server add|remove / set-lang。写入都在锁内、只改自己的字段。"""
+    if args == ["show"]:
+        cfg, state = read_config()
+        print(json.dumps(cfg, ensure_ascii=False, indent=1, sort_keys=True))
+        print("clash_config: {}".format(clash_config_state(cfg, state)))
+        return 0
+    ensure_state_dir()
+    if len(args) == 2 and args[0] == "set-clash-user":
+        user = args[1]
+        if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$", user):
+            raise KillswitchError("user_unknown", user=user)
+        uid, home = _lookup_user(user)
+        path = os.path.join(home, CLASH_YAML_REL)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise KillswitchError("user_yaml_missing", path=path, user=user)
+
+        def change(cfg):
+            cfg.update({"clash_user": user, "clash_uid": uid, "clash_yaml": path})
+        hint = msg("config_clash_hint", cmd=ROOT_CMD)
+        log_line = "config set-clash-user {} uid={}".format(user, uid)
+    elif len(args) == 3 and args[0] == "own-server" and args[1] in ("add", "remove"):
+        ip = validate_own_server(args[2])
+        adding = args[1] == "add"
+
+        def change(cfg):
+            current = [str(x) for x in (cfg.get("own_servers") or []) if isinstance(x, str)]
+            if adding and ip in current:
+                raise KillswitchError("own_exists", ip=ip)
+            if not adding and ip not in current:
+                raise KillswitchError("own_missing", ip=ip)
+            cfg["own_servers"] = current + [ip] if adding else [x for x in current if x != ip]
+        hint = msg("config_own_hint")
+        log_line = "config own-server {} {}".format(args[1], ip)
+    elif len(args) == 2 and args[0] == "set-lang" and args[1] in ("en", "zh"):
+        def change(cfg):
+            cfg["lang"] = args[1]
+        hint = ""
+        log_line = "config set-lang {}".format(args[1])
+    else:
+        raise KillswitchError("config_usage")
+    lock = acquire_user_lock()
+    try:
+        before, _ = read_config()
+        after = _update_config(change)
+        # 记下改动前后的全文（只有用户名、uid、路径、自有服务器地址与语言，不含机密），出问题时能对照回退
+        log("{} before={} after={}".format(log_line, json.dumps(before, sort_keys=True),
+                                           json.dumps(after, sort_keys=True)))
+    finally:
+        lock.release()
+    global LANG
+    LANG = config_lang()   # set-lang 后本次输出就用新语言
+    print(msg("config_saved"))
+    if hint:
+        print(hint)
+    return 0
+
+
+def main(argv):
+    os.environ.clear()
+    os.environ.update(SAFE_ENV)
+    os.umask(0o077)
+    global LANG
+    if not argv or argv[0] != "_scan-clash":
+        LANG = config_lang()
+    if not argv or argv[0] in ("-h", "--help"):
+        print(msg("usage"), end="")
+        return 0 if argv else 2
+    cmd = argv[0]
+    if cmd == "_scan-clash":
+        # 内部子命令：由自检在子进程里调用，结果经标准输出返回；不写任何文件。
+        print(json.dumps(scan_clash_inline(), ensure_ascii=False))
+        return 0
+    if os.geteuid() != 0:
+        print(msg("must_root"), file=sys.stderr)
+        return 1
+    handlers = {"on": cmd_on, "off": cmd_off, "reload": cmd_reload, "selfcheck": cmd_selfcheck,
+                "uninstall": cmd_uninstall}
+    try:
+        if cmd == "allow-extra":
+            return cmd_allow_extra(argv[1:])
+        if cmd == "config":
+            return cmd_config(argv[1:])
+        if cmd in handlers and len(argv) == 1:
+            return handlers[cmd]()
+        print(msg("bad_cmd", args=" ".join(argv)), file=sys.stderr)
+        return 2
+    except KillswitchError as exc:
+        print(msg("failed", err=exc.text()), file=sys.stderr)
+        log("{} failed: {}".format(cmd, exc))
+        return 1
+    except KeyboardInterrupt:
+        print("\n" + msg("interrupted"), file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main(sys.argv[1:]))

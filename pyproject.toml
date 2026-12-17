@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-net-guard"
+dynamic = ["version"]
+description = "macOS network guard for Claude Code: let claude reach the internet only through Clash, pause it when the network is not compliant, and an optional pf killswitch for the whole Mac."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+keywords = ["claude", "claude-code", "clash", "mihomo", "killswitch", "pf", "macos", "network"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Networking :: Firewalls",
+    "Topic :: Utilities",
+]
+
+[project.scripts]
+claude-net-guard = "claude_net_guard.guard:main"
+claude-killswitch = "claude_net_guard.killswitch_status:main"
+claude-net-guard-setup = "claude_net_guard.setup_cmd:main"
+
+[project.urls]
+Homepage = "https://github.com/jakoes-wu/claude-net-guard"
+Changelog = "https://github.com/jakoes-wu/claude-net-guard/blob/main/CHANGELOG.md"
+Issues = "https://github.com/jakoes-wu/claude-net-guard/issues"
+
+[tool.setuptools.dynamic]
+version = {attr = "claude_net_guard.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+claude_net_guard = ["data/*", "data/killswitch/*"]

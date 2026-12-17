@@ -1,0 +1,38 @@
+name: Release assets
+
+# 发布 release 时生成固定的源码包与 SHA256SUMS，作为 release 附件上传
+# （方案 docs/feature/feature-public-release.md §5.1 F）。GitHub 自动生成的源码包不保证字节稳定，不能拿来算校验和。
+# release 事件只在用户凭据（不是 GITHUB_TOKEN）创建 release 时触发；本项目用 `gh release create` 手工发布。
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # 只经环境变量引用 tag，不在 run 里内联 ${{ }}，避免脚本注入。
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Build the source archive
+        run: |
+          git archive --format=tar.gz --prefix="claude-net-guard-${TAG}/" -o "claude-net-guard-${TAG}.tar.gz" HEAD
+          sha256sum "claude-net-guard-${TAG}.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+      - name: Check the archive
+        # 包里必须有包代码，且 __version__ 与 tag（去掉前缀 v）一致，防止忘记改版本号就发布。
+        run: |
+          mkdir check
+          tar -xzf "claude-net-guard-${TAG}.tar.gz" -C check
+          test -f "check/claude-net-guard-${TAG}/src/claude_net_guard/__init__.py"
+          version="$(python3 -c 'import re, sys; print(re.search(r"__version__ = \"([^\"]+)\"", open(sys.argv[1]).read()).group(1))' "check/claude-net-guard-${TAG}/src/claude_net_guard/__init__.py")"
+          test "v${version}" = "${TAG}" || { echo "__version__ ${version} does not match tag ${TAG}"; exit 1; }
+      - name: Upload to the release
+        run: gh release upload "${TAG}" "claude-net-guard-${TAG}.tar.gz" SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"

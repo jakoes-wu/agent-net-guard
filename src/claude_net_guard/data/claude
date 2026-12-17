@@ -1,0 +1,77 @@
+#!/bin/sh
+# claude 网络闸门包装脚本：在 PATH 里排在真正的 claude 前面，claude 与所有 claude-* 启动命令都会经过这里。
+#
+# 前置条件：
+#   - 由 claude-net-guard-setup install-shim 复制到 DIR（默认 ~/.local/share/claude-net-guard/bin），
+#     且用户已把 DIR 放到 PATH 最前、位于真正 claude 所在目录（如 ~/.local/bin）之前；
+#   - 同目录有 claude-net-guard，系统有 /usr/bin/python3；
+#   - PATH 里本目录之后还能找到真正的 claude（官方安装为 ~/.local/bin/claude）。
+# 流程：启动前检查（不合规返回 75）→ 后台起看门狗 → 前台运行真正的 claude → 透传其退出码。
+# 方案：仓库 claude-net-guard 的 docs/feature/feature-net-guard.md、docs/feature/feature-public-release.md §5.1 C/H
+# 输出语言：CLAUDE_NET_GUARD_LANG=en|zh，否则读 ~/.config/claude-net-guard/lang 第一行，只认 zh，其余英文。
+#
+# 本脚本把所有参数原样交给 claude，因此自身不处理 -h/--help；看门狗的用法见 `claude-net-guard -h`。
+# 应急开关：CLAUDE_NET_GUARD=off claude ...（跳过检查与看门狗，会打印警告）。
+
+self_dir=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
+
+# 只决定本脚本两句提示用哪种语言；不影响检查结果。
+lang=${CLAUDE_NET_GUARD_LANG:-}
+if [ -z "$lang" ] && [ -f "$HOME/.config/claude-net-guard/lang" ]; then
+  read -r lang < "$HOME/.config/claude-net-guard/lang" || :
+fi
+guard="$self_dir/claude-net-guard"
+
+# 在 PATH 里找第一个不是本脚本的 claude。必须跳过本目录，否则会无限递归调用自己。
+real=
+old_ifs=$IFS
+IFS=:
+set -f  # PATH 里的目录名不做通配展开
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  cand="$dir/claude"
+  [ -f "$cand" ] && [ -x "$cand" ] || continue
+  cand_dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || continue
+  [ "$cand_dir" = "$self_dir" ] && continue
+  real=$cand
+  break
+done
+IFS=$old_ifs
+set +f
+if [ -z "$real" ]; then
+  if [ "$lang" = zh ]; then
+    echo "[claude-net-guard] PATH 里找不到真正的 claude" >&2
+  else
+    echo "[claude-net-guard] cannot find the real claude on PATH" >&2
+  fi
+  exit 127
+fi
+
+if [ "${CLAUDE_NET_GUARD:-}" = off ]; then
+  if [ "$lang" = zh ]; then
+    echo "[claude-net-guard] 警告：CLAUDE_NET_GUARD=off，本次不检查网络，流量可能经物理网卡直连" >&2
+  else
+    echo "[claude-net-guard] warning: CLAUDE_NET_GUARD=off, the network is not checked this time and traffic may go out directly" >&2
+  fi
+  exec "$real" "$@"
+fi
+
+/usr/bin/python3 "$guard" check || exit 75
+
+# 这三个信号一律只用空函数接住：
+# - INT：Ctrl-C 会发给整个前台进程组，claude 自己处理；本脚本不能因此先退出。
+# - TERM/HUP：本脚本一旦先退出，看门狗会因父进程变化而退出，claude 就在无人看管的状态下继续运行。
+# 不能写成 trap '' ...（忽略）：忽略状态会经 exec 继承给 claude，改变它对 Ctrl-C 的处理。
+trap ':' INT TERM HUP
+
+/usr/bin/python3 "$guard" watch --root $$ &
+guard_pid=$!
+
+# 必须在前台运行、不能 exec：claude 若是交互 shell 的直接子进程，看门狗暂停它时 zsh 会报 suspended
+# 并收回终端，恢复后也回不到前台（2026-10-09 伪终端实测）。由本脚本在前台等待则不会惊动 zsh。
+"$real" "$@"
+rc=$?
+
+kill "$guard_pid" 2>/dev/null
+wait "$guard_pid" 2>/dev/null
+exit "$rc"

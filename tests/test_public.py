@@ -1,0 +1,737 @@
+#!/usr/bin/python3
+"""公开发布改造的单元测试（方案 docs/feature/feature-public-release.md §8 P2–P6b、P10–P15）。
+
+前置条件：macOS（或任意有 python3 的系统，部分用例用 /usr/bin/python3 跑独立副本，没有时跳过）；
+不需要 sudo，不碰 pf、网络、launchd、真实设置文件与真实状态文件：被测模块里的路径常量一律指向临时目录。
+运行（仓库根目录）：python3 -m unittest -v tests.test_public
+"""
+
+import ast
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import string
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PKG = os.path.join(ROOT, "src", "claude_net_guard")
+KS_ROOT_PATH = os.path.join(PKG, "data", "killswitch", "killswitch-root")
+CJK = re.compile("[一-鿿]")
+SYS_PY = "/usr/bin/python3"
+
+# 被测模块在 import 时就按环境变量与 ~/.config/claude-net-guard/lang 定下输出语言；
+# 先固定成英文，免得本机切到中文后，按英文断言的用例失败。
+os.environ["CLAUDE_NET_GUARD_LANG"] = "en"
+sys.path.insert(0, os.path.join(ROOT, "src"))
+from claude_net_guard import setup_cmd  # noqa: E402
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+guard = load("t_guard", os.path.join(PKG, "guard.py"))
+ckst = load("t_killswitch_status", os.path.join(PKG, "killswitch_status.py"))
+ks = load("t_killswitch_root", KS_ROOT_PATH)
+ks.CONFIG_OWNER_UID = os.getuid()
+
+# 公开仓库的测试只用文档网段地址，标准库不把它们算公网；在测试里给 ks 换一个把文档网段当公网的 ipaddress。
+_DOC_NETS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
+
+
+class _DocAddr(object):
+    def __init__(self, addr):
+        self.addr = addr
+        self.is_global = True
+        self.is_multicast = False
+
+    def __str__(self):
+        return str(self.addr)
+
+
+def _doc_ip_address(value):
+    addr = ipaddress.ip_address(value)
+    if any(addr in n for n in _DOC_NETS if n.version == addr.version):
+        return _DocAddr(addr)
+    return addr
+
+
+DOC_IPADDRESS = types.SimpleNamespace(ip_address=_doc_ip_address, IPv4Address=ipaddress.IPv4Address,
+                                      ip_network=ipaddress.ip_network)
+
+MODULES = {"guard.py": guard, "killswitch_status.py": ckst, "setup_cmd.py": setup_cmd, "killswitch-root": ks}
+SOURCES = {"guard.py": os.path.join(PKG, "guard.py"), "killswitch_status.py": os.path.join(PKG, "killswitch_status.py"),
+           "setup_cmd.py": os.path.join(PKG, "setup_cmd.py"), "killswitch-root": KS_ROOT_PATH}
+
+
+def capture(func, *args, **kw):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = func(*args, **kw)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TmpCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ncg-test.")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write(self, rel, text, mode=0o644):
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, mode)
+        return path
+
+
+# ———————————————————————— P2 / P3 看门狗读设置文件 ————————————————————————
+
+class P2OwnServersFile(TmpCase):
+    def cfg(self, data, dir_mode=0o755, file_mode=0o644):
+        d = os.path.join(self.tmp, "cfg")
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, dir_mode)
+        return self.write("cfg/config.json", json.dumps(data), file_mode)
+
+    def test_missing(self):
+        self.assertEqual(guard.load_own_servers(os.path.join(self.tmp, "none", "config.json"), os.getuid()),
+                         (frozenset(), "missing"))
+
+    def test_ok(self):
+        path = self.cfg({"own_servers": ["203.0.113.10", "2001:db8::1"]})
+        ips, state = guard.load_own_servers(path, os.getuid())
+        self.assertEqual(state, "ok")
+        self.assertEqual({str(x) for x in ips}, {"203.0.113.10", "2001:db8::1"})
+
+    def test_unsafe_variants(self):
+        path = self.cfg({"own_servers": ["203.0.113.10"]}, file_mode=0o666)
+        self.assertEqual(guard.load_own_servers(path, os.getuid()), (frozenset(), "unsafe"))
+        os.chmod(path, 0o644)
+        os.chmod(os.path.dirname(path), 0o777)
+        self.assertEqual(guard.load_own_servers(path, os.getuid()), (frozenset(), "unsafe"))
+        os.chmod(os.path.dirname(path), 0o755)
+        # 属主不对（要求 root，实际是当前用户）
+        if os.getuid() != 0:
+            self.assertEqual(guard.load_own_servers(path, 0), (frozenset(), "unsafe"))
+        link = os.path.join(os.path.dirname(path), "link.json")
+        os.symlink(path, link)
+        self.assertEqual(guard.load_own_servers(link, os.getuid()), (frozenset(), "unsafe"))
+
+    def test_invalid_content(self):
+        for text in ("{bad", json.dumps({"own_servers": ["not-an-ip"]}), json.dumps([1, 2])):
+            path = self.write("cfg/config.json", text)
+            os.chmod(os.path.dirname(path), 0o755)
+            self.assertEqual(guard.load_own_servers(path, os.getuid()), (frozenset(), "invalid"), text)
+
+
+class P3DoubleSource(unittest.TestCase):
+    def test_both_required(self):
+        own = frozenset(guard.ipaddress.ip_address(a) for a in ("203.0.113.10",))
+        nets = guard.host_excludes(["203.0.113.10/32", "203.0.113.11/32", "198.51.100.0/24"], own)
+        self.assertEqual([str(n) for n in nets], ["203.0.113.10/32"])   # 只在 Clash 名单里的不放行
+        self.assertEqual(guard.host_excludes(["203.0.113.10/32"], frozenset()), [])   # 设置文件空：一个都不放
+
+
+# ———————————————————————— P4 / P4b / P5 root 程序 config 与设置 ————————————————————————
+
+class KsConfigCase(TmpCase):
+    def setUp(self):
+        super().setUp()
+        self.saved = {k: getattr(ks, k) for k in ("CONFIG_DIR", "CONFIG_PATH", "ensure_state_dir",
+                                                    "acquire_user_lock", "log", "LANG")}
+        ks.CONFIG_DIR = os.path.join(self.tmp, "claude-net-guard")
+        ks.CONFIG_PATH = ks.CONFIG_DIR + "/config.json"
+        ks.ensure_state_dir = lambda: None
+        ks.acquire_user_lock = lambda: mock.Mock()
+        ks.log = lambda text: None
+        ks.LANG = "en"
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(ks, k, v)
+        super().tearDown()
+
+    def config(self):
+        with open(ks.CONFIG_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+
+
+class P4ConfigCommand(KsConfigCase):
+    @mock.patch.object(ks, "ipaddress", DOC_IPADDRESS)
+    def test_own_server_add_remove(self):
+        rc, _, _ = capture(ks.cmd_config, ["own-server", "add", "203.0.113.10"])
+        self.assertEqual(rc, 0)
+        st = os.lstat(ks.CONFIG_PATH)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(os.lstat(ks.CONFIG_DIR).st_mode), 0o755)
+        capture(ks.cmd_config, ["own-server", "add", "2001:db8::10"])   # 公网 IPv6 可加（文档网段按公网对待）
+        self.assertEqual(self.config()["own_servers"], ["203.0.113.10", "2001:db8::10"])
+        with self.assertRaises(ks.KillswitchError):
+            ks.cmd_config(["own-server", "add", "203.0.113.10"])          # 重复
+        capture(ks.cmd_config, ["own-server", "remove", "203.0.113.10"])
+        self.assertEqual(self.config()["own_servers"], ["2001:db8::10"])
+        with self.assertRaises(ks.KillswitchError):
+            ks.cmd_config(["own-server", "remove", "203.0.113.10"])       # 不在名单
+
+    def test_own_server_rejects(self):
+        for bad in ("10.0.0.0", "192.168.0.0", "203.0.113.0/24", "example.com", "fe80::1", "224.0.0.0", "::1"):
+            with self.assertRaises(ks.KillswitchError, msg=bad):
+                ks.validate_own_server(bad)
+
+    def test_keeps_unknown_fields_and_set_lang(self):
+        os.makedirs(ks.CONFIG_DIR)
+        with open(ks.CONFIG_PATH, "w") as fh:
+            json.dump({"future_field": 1, "lang": "en"}, fh)
+        rc, out, _ = capture(ks.cmd_config, ["set-lang", "zh"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.config(), {"future_field": 1, "lang": "zh"})
+        self.assertEqual(ks.config_lang(), "zh")
+        self.assertTrue(CJK.search(out))   # set-lang 之后本次输出就换语言
+
+    def test_set_clash_user(self):
+        home = os.path.join(self.tmp, "home")
+        yaml = os.path.join(home, ks.CLASH_YAML_REL)
+        os.makedirs(os.path.dirname(yaml))
+        with mock.patch.object(ks, "_lookup_user", return_value=(os.getuid(), home)):
+            with self.assertRaises(ks.KillswitchError) as ctx:
+                ks.cmd_config(["set-clash-user", "alice"])              # 文件还不存在
+            self.assertEqual(ctx.exception.code, "user_yaml_missing")
+            open(yaml, "w").close()
+            rc, _, _ = capture(ks.cmd_config, ["set-clash-user", "alice"])
+        self.assertEqual(rc, 0)
+        cfg = self.config()
+        self.assertEqual((cfg["clash_user"], cfg["clash_uid"], cfg["clash_yaml"]), ("alice", os.getuid(), yaml))
+        self.assertEqual(ks.clash_config_state(), "ok")
+        self.assertEqual(ks.clash_settings(), (yaml, os.getuid(), "alice"))
+
+    def test_bad_usage_and_user(self):
+        for args in ([], ["own-server", "add"], ["set-lang", "fr"], ["bogus"]):
+            with self.assertRaises(ks.KillswitchError):
+                ks.cmd_config(args)
+        with self.assertRaises(ks.KillswitchError):
+            ks.cmd_config(["set-clash-user", "-rf"])
+
+    def test_unsafe_config_not_overwritten(self):
+        os.makedirs(ks.CONFIG_DIR)
+        with open(ks.CONFIG_PATH, "w") as fh:
+            fh.write("{bad")
+        with self.assertRaises(ks.KillswitchError) as ctx:
+            ks.cmd_config(["set-lang", "zh"])
+        self.assertEqual(ctx.exception.code, "config_unsafe")
+        self.assertEqual(open(ks.CONFIG_PATH).read(), "{bad")
+
+
+class P4bScanAndStatus(KsConfigCase):
+    def test_scan_not_configured(self):
+        scan = ks.scan_clash_inline()
+        self.assertEqual(scan["error"], "clash_not_configured")
+        self.assertEqual(scan["detail"]["code"], "clash_not_configured")
+        self.assertEqual(ks.clash_config_state(), "missing")
+
+    def test_config_states(self):
+        os.makedirs(ks.CONFIG_DIR)
+        with open(ks.CONFIG_PATH, "w") as fh:
+            json.dump({"lang": "zh"}, fh)
+        self.assertEqual(ks.clash_config_state(), "missing")
+        with open(ks.CONFIG_PATH, "w") as fh:
+            json.dump({"clash_yaml": 3, "clash_uid": "x"}, fh)
+        self.assertEqual(ks.clash_config_state(), "invalid")
+        os.chmod(ks.CONFIG_PATH, 0o666)
+        self.assertEqual(ks.clash_config_state(), "invalid")
+        self.assertEqual(ks.config_lang(), "en")   # 不安全的设置文件里的 lang 也不采用
+
+    def test_write_status_off_branch_has_clash_config(self):
+        saved = (ks.STATUS_PATH, ks.INTENT_PATH, ks.anchor_rule_lines, ks.ALLOW_PATH)
+        ks.STATUS_PATH = os.path.join(self.tmp, "status")
+        ks.INTENT_PATH = os.path.join(self.tmp, "intent")
+        ks.ALLOW_PATH = os.path.join(self.tmp, "allow.json")
+        ks.anchor_rule_lines = lambda: []
+        try:
+            status = ks._selfcheck(None, debounce=False)
+        finally:
+            ks.STATUS_PATH, ks.INTENT_PATH, ks.anchor_rule_lines, ks.ALLOW_PATH = saved
+        self.assertEqual(status["intent"], "off")
+        self.assertEqual(status["clash_config"], "missing")
+        self.assertIn("reason_detail", status)
+
+    def test_status_command_old_root(self):
+        for lang, want in (("en", "Clash settings: unknown (the killswitch program is an older version, reinstall it)"),
+                           ("zh", "Clash 设置：未知（开关程序是旧版，请重装）")):
+            out = run_status_cmd("status", {"intent": "on", "result": "ok", "checked_at": 0}, lang)
+            self.assertIn(want, out)
+        out = run_status_cmd("status", {"intent": "off", "result": "off", "checked_at": 0, "clash_config": "missing"},
+                             "en")
+        self.assertIn("not configured, run sudo", out)
+
+
+class P5ReloadNotConfigured(KsConfigCase):
+    def test_reload_refused(self):
+        rc, out, err = capture(ks.cmd_reload)
+        self.assertEqual(rc, 2)
+        self.assertIn("set-clash-user", err)
+
+
+# ———————————————————————— P6 / P6b 安装命令与独立副本 ————————————————————————
+
+class P6InstallShim(TmpCase):
+    def run_setup(self, *args, path=None):
+        env = {"PATH": path} if path is not None else {}
+        with mock.patch.dict(os.environ, env):
+            return capture(setup_cmd.main, list(args))
+
+    def test_install_backup_check(self):
+        target = os.path.join(self.tmp, "bin")
+        os.makedirs(target)
+        with open(os.path.join(target, "claude"), "w") as fh:
+            fh.write("old wrapper\n")
+        os.symlink("/nonexistent/claude-net-guard", os.path.join(target, "claude-net-guard"))
+        rc, out, _ = self.run_setup("install-shim", "--dir", target)
+        self.assertEqual(rc, 0)
+        names = sorted(os.listdir(target))
+        baks = [n for n in names if ".bak." in n]
+        self.assertEqual(len(baks), 2, names)
+        link_bak = [n for n in baks if n.startswith("claude-net-guard.bak.")][0]
+        self.assertTrue(os.path.islink(os.path.join(target, link_bak)))   # 软链原样备份，不跟随
+        for name, rel in setup_cmd.SHIM_FILES:
+            dest = os.path.join(target, name)
+            self.assertEqual(setup_cmd.sha256(dest), setup_cmd.sha256(os.path.join(PKG, rel)))
+            self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o755)
+        # 重装同样内容：不再产生备份
+        self.run_setup("install-shim", "--dir", target)
+        self.assertEqual(len([n for n in os.listdir(target) if ".bak." in n]), 2)
+        rc, _, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
+        self.assertEqual(rc, 0)
+        with open(os.path.join(target, "claude-killswitch"), "a") as fh:
+            fh.write("# changed\n")
+        rc, out, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
+        self.assertEqual(rc, 1)
+        self.assertIn("claude-killswitch", out)
+        # PATH 里第一个 claude 不是 DIR 里的：同样判不合格
+        self.run_setup("install-shim", "--dir", target)
+        rc, out, _ = self.run_setup("install-shim", "--dir", target, "--check", path="/usr/bin:/bin")
+        self.assertEqual(rc, 1)
+
+    def test_killswitch_files(self):
+        out_dir = os.path.join(self.tmp, "ks")
+        rc, out, _ = self.run_setup("killswitch-files", "--out", out_dir)
+        self.assertEqual(rc, 0)
+        for name in setup_cmd.KILLSWITCH_FILES:
+            dest = os.path.join(out_dir, name)
+            self.assertIn(setup_cmd.sha256(dest), out)
+            self.assertEqual(setup_cmd.sha256(dest), setup_cmd.sha256(os.path.join(PKG, "data", "killswitch", name)))
+        self.assertIn("install-root.sh", out)
+
+
+@unittest.skipUnless(os.path.exists(SYS_PY), "没有 /usr/bin/python3")
+class P6bStandaloneCopies(TmpCase):
+    def test_copies_run_without_package(self):
+        target = os.path.join(self.tmp, "bin")
+        capture(setup_cmd.main, ["install-shim", "--dir", target])
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.tmp, "CLAUDE_NET_GUARD_LANG": "en",
+               "CLAUDE_NET_GUARD_SOCK": os.path.join(self.tmp, "missing.sock")}
+        cwd = self.tmp   # 不在仓库里运行，确保 import 不到包
+        r = subprocess.run([SYS_PY, os.path.join(target, "claude-net-guard"), "-h"], env=env, cwd=cwd,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run([SYS_PY, os.path.join(target, "claude-net-guard"), "check"], env=env, cwd=cwd,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot reach the Clash controller", r.stderr.decode())
+        r = subprocess.run([SYS_PY, os.path.join(target, "claude-killswitch"), "-h"], env=env, cwd=cwd,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        if not os.path.exists(ckst.STATUS_PATH):
+            r = subprocess.run([SYS_PY, os.path.join(target, "claude-killswitch"), "status"], env=env, cwd=cwd,
+                               stdout=subprocess.PIPE)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("not installed", r.stdout.decode())
+
+    def test_no_package_imports(self):
+        for name in ("guard.py", "killswitch_status.py"):
+            tree = ast.parse(open(os.path.join(PKG, name), encoding="utf-8").read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    self.assertFalse(any(a.name.startswith("claude_net_guard") for a in node.names), name)
+                if isinstance(node, ast.ImportFrom):
+                    self.assertFalse(node.level or (node.module or "").startswith("claude_net_guard"), name)
+
+    def test_versions_match(self):
+        from claude_net_guard import __version__
+        self.assertEqual(guard.__version__, __version__)
+        self.assertEqual(ckst.__version__, __version__)
+
+
+# ———————————————————————— P10 文字表 / P11 语言选择 ————————————————————————
+
+def fields(text):
+    return {f for _, f, _, _ in string.Formatter().parse(text) if f}
+
+
+class P10MessageTables(unittest.TestCase):
+    def test_pairs_and_placeholders(self):
+        for fname, mod in MODULES.items():
+            for key, pair in mod.MSGS.items():
+                self.assertIsInstance(pair, tuple, (fname, key))
+                self.assertEqual(len(pair), 2, (fname, key))
+                self.assertEqual(fields(pair[0]), fields(pair[1]), (fname, key))
+                self.assertFalse(CJK.search(pair[0]), "英文句里有中文：{} {}".format(fname, key))
+                kw = {f: "x" for f in fields(pair[0])}
+                for lang_text in pair:
+                    lang_text.format(**kw)
+
+    def test_shared_ks_codes_consistent(self):
+        # 三处都翻译状态文件里的 ks.* 代码，条目要一致
+        for key in [k for k in ckst.MSGS if k.startswith("ks.")]:
+            self.assertEqual(ckst.MSGS[key][1].strip(), ks.MSGS[key][1].strip(), key)
+            self.assertIn(key, guard.MSGS, key)
+
+
+class P11Language(TmpCase):
+    def test_guard_and_status_resolve(self):
+        lang_file = self.write("lang", "zh\n")
+        for mod in (guard, ckst, setup_cmd):
+            with mock.patch.object(mod, "LANG_FILE", lang_file):
+                with mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": ""}):
+                    got = mod.resolve_lang()
+                    self.assertEqual(got[0] if isinstance(got, tuple) else got, "zh")
+                with mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": "en"}):
+                    got = mod.resolve_lang()
+                    self.assertEqual(got[0] if isinstance(got, tuple) else got, "en")   # 环境变量优先
+                with mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": "fr"}):
+                    got = mod.resolve_lang()
+                    self.assertEqual(got[0] if isinstance(got, tuple) else got, "en")   # 非法取值按英文
+            with mock.patch.object(mod, "LANG_FILE", os.path.join(self.tmp, "none")), \
+                    mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": ""}):
+                got = mod.resolve_lang()
+                self.assertEqual(got[0] if isinstance(got, tuple) else got, "en")       # 缺省英文
+
+    def test_setup_lang_writes_file(self):
+        lang_file = os.path.join(self.tmp, "cfg", "lang")
+        with mock.patch.object(setup_cmd, "LANG_FILE", lang_file), \
+                mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": ""}):
+            rc, _, _ = capture(setup_cmd.main, ["lang", "zh"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(open(lang_file).read(), "zh\n")
+            self.assertEqual([n for n in os.listdir(os.path.dirname(lang_file)) if ".tmp." in n], [])
+            rc, out, _ = capture(setup_cmd.main, ["lang"])
+            self.assertIn("zh", out)
+        setup_cmd.LANG = "en"
+
+    def test_wrapper_reads_lang(self):
+        # 包装脚本只认 zh：找不到真正的 claude 时的提示按语言输出
+        for value, want in (("zh", "找不到真正的 claude"), ("fr", "cannot find the real claude")):
+            os.makedirs(os.path.join(self.tmp, ".config", "claude-net-guard"), exist_ok=True)
+            with open(os.path.join(self.tmp, ".config", "claude-net-guard", "lang"), "w") as fh:
+                fh.write(value + "\n")
+            empty = os.path.join(self.tmp, "empty")
+            os.makedirs(empty, exist_ok=True)
+            r = subprocess.run(["/bin/sh", os.path.join(PKG, "data", "claude")],
+                               env={"PATH": empty, "HOME": self.tmp}, stderr=subprocess.PIPE)
+            self.assertEqual(r.returncode, 127)
+            self.assertIn(want, r.stderr.decode())
+
+
+# ———————————————————————— P12 存储代码的显示与兼容 ————————————————————————
+
+def run_status_cmd(cmd, content, lang):
+    d = tempfile.mkdtemp()
+    try:
+        path = os.path.join(d, "status")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(content, fh, ensure_ascii=False)
+        with mock.patch.object(ckst, "STATUS_PATH", path), mock.patch.object(ckst, "LANG", lang):
+            rc, out, err = capture(ckst.main, [cmd])
+        return out + err
+    finally:
+        shutil.rmtree(d)
+
+
+class P12Display(TmpCase):
+    STATE = {"intent": "on", "result": "broken", "reason": "rule_count_mismatch,probe_not_counted",
+             "reason_detail": "anchor rules 3, expected 12", "unlisted_error": "timeout", "checked_at": 0,
+             "allow": [{"ip": "198.51.100.87", "source": {"kind": "node", "note": ""}},
+                       {"ip": "203.0.113.4", "source": {"kind": "extra", "note": "VPN-A"}},
+                       {"ip": "192.0.2.221", "source": "额外名单：旧格式"}]}
+
+    def test_status_and_list_both_languages(self):
+        en = run_status_cmd("status", self.STATE, "en")
+        self.assertIn("anchor rule count does not match; the probe packet was not counted", en)
+        self.assertIn("(anchor rules 3, expected 12)", en)
+        self.assertIn("read timed out", en)
+        zh = run_status_cmd("status", self.STATE, "zh")
+        self.assertIn("锚点规则条数与期望不符；探针包未被锚点规则计数", zh)
+        self.assertIn("读取超时", zh)
+        en = run_status_cmd("list", self.STATE, "en")
+        self.assertIn("Clash node", en)
+        self.assertIn("extra list: VPN-A", en)
+        self.assertIn("额外名单：旧格式", en)    # 旧格式原样显示
+        zh = run_status_cmd("list", self.STATE, "zh")
+        self.assertIn("节点：", zh)
+        self.assertIn("额外名单：VPN-A", zh)
+
+    def test_old_format_reason_shown_as_is(self):
+        out = run_status_cmd("status", dict(self.STATE, reason="pf 未启用", reason_detail=""), "en")
+        self.assertIn("pf 未启用", out)
+
+    def test_guard_alert_log_english_display_lang(self):
+        path = self.write("ks.status", json.dumps({"intent": "on", "result": "broken", "reason": "pf_disabled",
+                                                    "reason_detail": "table 1, list 2", "checked_at": 0}))
+        alert, _, kind = guard.read_killswitch_alert(path, 0, 0)
+        self.assertEqual(kind, "broken")
+        self.assertEqual(str(alert), "rules not in effect: pf is disabled (table 1, list 2)")   # 日志
+        self.assertEqual(alert.text("zh"), "规则失效：pf 未启用（table 1, list 2）")             # 中文通知
+        path = self.write("ks2.status", json.dumps({"intent": "on", "result": "ok", "unlisted_error": "invalid",
+                                                     "checked_at": __import__("time").time()}))
+        alert, _, kind = guard.read_killswitch_alert(path, __import__("time").time(), 0)
+        self.assertEqual(kind, "notice")
+        self.assertIn("has entries reload cannot accept", str(alert))
+        self.assertFalse(CJK.search(str(alert)))
+        self.assertIn("有 reload 无法接受的项", alert.text("zh"))
+
+
+class P12ReloadSourcesOnly(KsConfigCase):
+    YAML = "proxies:\n  - name: a\n    server: 198.51.100.87\ntun:\n  device: utun9\n  route-exclude-address: []\n"
+
+    def setUp(self):
+        super().setUp()
+        self.saved2 = {k: getattr(ks, k) for k in ("ALLOW_PATH", "EXTRA_PATH", "read_clash_text", "clash_settings",
+                                                     "_load_rules", "validate_host_ip")}
+        ks.ALLOW_PATH = os.path.join(self.tmp, "allow.json")
+        ks.EXTRA_PATH = os.path.join(self.tmp, "allow-extra.conf")
+        ks.read_clash_text = lambda: self.YAML
+        ks.clash_settings = lambda: ("/x", 0, "alice")
+
+        def no_reload(_):
+            raise AssertionError("规则不应重装")
+        ks._load_rules = no_reload
+        # 文档网段在标准库里不算公网：测试里放宽成“合法 IPv4 即可”
+        ks.validate_host_ip = lambda raw, what: str(ks.ipaddress.IPv4Address(raw.strip().strip("'\"")))
+
+    def tearDown(self):
+        for k, v in self.saved2.items():
+            setattr(ks, k, v)
+        super().tearDown()
+
+    def test_old_sources_rewritten_without_prompt(self):
+        with open(ks.ALLOW_PATH, "w") as fh:
+            json.dump({"ips": ["198.51.100.87"], "device": "utun9", "sources": {"198.51.100.87": "节点"}}, fh)
+        with mock.patch("builtins.input", side_effect=AssertionError("不应询问 yes")):
+            rc, out, _ = capture(ks.cmd_reload)
+        self.assertEqual(rc, 0)
+        self.assertIn("Only the source notes changed", out)
+        data = json.load(open(ks.ALLOW_PATH))
+        self.assertEqual(data["sources"], {"198.51.100.87": {"kind": "node", "note": ""}})
+        rc, out, _ = capture(ks.cmd_reload)   # 再来一次：完全没变化
+        self.assertIn("has not changed", out)
+
+
+# ———————————————————————— P14 没有漏翻译 / P15 取文字出错 ————————————————————————
+
+def cjk_strings_outside_msgs(path):
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    skip = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and node.body \
+                and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant):
+            skip.add(id(node.body[0].value))
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "MSGS" for t in node.targets):
+            skip.update(id(x) for x in ast.walk(node.value))
+    return [(n.lineno, n.value[:40]) for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and CJK.search(n.value) and id(n) not in skip]
+
+
+class P14NoMissedTranslation(unittest.TestCase):
+    def test_python_sources(self):
+        for name, path in SOURCES.items():
+            self.assertEqual(cjk_strings_outside_msgs(path), [], name)
+
+    def test_wrapper_cjk_only_in_zh_branch(self):
+        lines = open(os.path.join(PKG, "data", "claude"), encoding="utf-8").read().splitlines()
+        for i, line in enumerate(lines):
+            code = re.sub(r"\s+#.*$", "", line)   # 行尾注释不查
+            if CJK.search(code) and not line.lstrip().startswith("#"):
+                self.assertIn('if [ "$lang" = zh ]', lines[i - 1], "第 {} 行".format(i + 1))
+
+    def test_install_root_pairs(self):
+        lines = open(os.path.join(PKG, "data", "killswitch", "install-root.sh"), encoding="utf-8").read().splitlines()
+        for i, line in enumerate(lines):
+            if not CJK.search(line) or line.lstrip().startswith("#"):
+                continue
+            if "die " in line:
+                self.assertRegex(line, r'die "[^"一-鿿]*" "[^"]*"', "第 {} 行".format(i + 1))
+            elif "/bin/echo" in line and " / " not in line:
+                self.assertIn("/bin/echo", lines[i - 1], "第 {} 行".format(i + 1))
+                self.assertFalse(CJK.search(lines[i - 1]), "第 {} 行前一行应是英文".format(i + 1))
+
+    def test_english_outputs(self):
+        for args in (["-h"],):
+            rc, out, err = capture(ckst.main, args)
+            self.assertFalse(CJK.search(out + err))
+        for cmd in ("status", "list"):
+            out = run_status_cmd(cmd, P12Display.STATE.__class__(P12Display.STATE, allow=[
+                {"ip": "198.51.100.87", "source": {"kind": "node", "note": ""}}]), "en")
+            self.assertFalse(CJK.search(out), out)
+        with mock.patch.object(setup_cmd, "LANG", "en"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                setup_cmd.main(["-h"])
+            self.assertFalse(CJK.search(out.getvalue()))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            guard.main(["-h"])
+        self.assertFalse(CJK.search(out.getvalue()))
+        with mock.patch.object(ks, "config_lang", return_value="en"):
+            rc, out, err = capture(ks.main, ["-h"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(CJK.search(out))
+        os.environ.update({k: v for k, v in SAVED_ENV.items()})   # ks.main 会清空环境，这里恢复
+
+
+SAVED_ENV = dict(os.environ)
+
+
+class P15BrokenText(TmpCase):
+    def test_check_still_refuses(self):
+        args = mock.Mock(sock=os.path.join(self.tmp, "missing.sock"), probe_ip="1.1.1.1")
+        bad = {"refuse_head": ("{nope}", "{nope}"), "ctl_unreachable": ("{x", "{x"), "refuse_hint": ("}", "}")}
+        with mock.patch.dict(guard.MSGS, bad), mock.patch.object(guard, "LOG_PATH", os.path.join(self.tmp, "g.log")):
+            rc, _, err = capture(guard.cmd_check, args)
+        self.assertEqual(rc, guard.EXIT_VIOLATION)
+        self.assertTrue(err)
+
+    def test_msg_never_raises(self):
+        for mod in (guard, ckst, setup_cmd):
+            with mock.patch.dict(mod.MSGS, {"k": ("{a} {b", "{a")}):
+                self.assertIsInstance(mod.msg("k", a=1), str)
+                self.assertIsInstance(mod.msg("missing-key", a=1), str)
+        with mock.patch.dict(ks.MSGS, {"k": ("{a} {b", "{a")}):
+            self.assertIsInstance(ks.msg("k", a=1), str)
+        m = guard.Msg("paused", reasons=guard.Msg("nope-code"))
+        self.assertIsInstance(m.text("zh"), str)
+        self.assertIsInstance(m.key(), str)
+
+
+# ———————————————————— P2 / P15 看门狗主循环：设置文件日志只记一次、文字表坏了也不崩 ————————————————————
+
+
+class WatchLoop(TmpCase):
+    """把 cmd_watch 依赖的外部调用全部换成替身，跑若干轮完整检查后让父进程“变化”使循环退出。"""
+
+    def run_watch(self, rounds, status_reasons, msgs=None):
+        root = 424242
+        log = os.path.join(self.tmp, "g.log")
+        ppids = [root] * rounds + [1]
+        sent = []
+
+        def fake_status(*_a, **_k):
+            st = guard.Status()
+            st.reasons = list(status_reasons)
+            return st
+
+        notifier = mock.Mock()
+        notifier.send.side_effect = lambda text: sent.append(text)
+        patches = [
+            mock.patch.object(guard, "LOG_PATH", log),
+            mock.patch.object(guard.os, "getppid", side_effect=lambda: ppids.pop(0) if len(ppids) > 1 else 1),
+            mock.patch.object(guard.signal, "signal"),
+            mock.patch.object(guard, "Notifier", return_value=notifier),
+            mock.patch.object(guard, "EventWaiter", side_effect=OSError("no route socket in tests")),
+            mock.patch.object(guard, "find_mihomo_pid", return_value=None),
+            mock.patch.object(guard, "process_tree", return_value=([], set())),
+            mock.patch.object(guard, "signal_all"),
+            mock.patch.object(guard, "load_own_servers", return_value=(frozenset(), "missing")),
+            mock.patch.object(guard, "check_status", side_effect=fake_status),
+            mock.patch.object(guard, "find_violations", return_value=([], [])),
+            mock.patch.object(guard, "read_killswitch_alert", return_value=(None, {}, None)),
+            mock.patch.dict(guard.MSGS, msgs or {}),
+        ]
+        args = mock.Mock(root=root, interval=0.001, sock="unused", probe_ip="1.1.1.1", config="unused")
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            rc = guard.cmd_watch(args)
+        with open(log, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        return rc, lines, sent
+
+    def test_own_servers_state_logged_once(self):
+        rc, lines, _ = self.run_watch(5, [])
+        self.assertEqual(rc, guard.EXIT_OK)
+        self.assertEqual(sum("own_servers_config" in l for l in lines), 1, lines)
+        self.assertTrue(any("watch_stop" in l for l in lines))
+
+    def test_broken_text_does_not_crash_watch(self):
+        bad = {"paused": ("{nope}", "{nope}"), "tun_disabled": ("{x", "{x"), "paren": ("}", "}")}
+        rc, lines, sent = self.run_watch(4, [guard.Msg("tun_disabled")], bad)
+        self.assertEqual(rc, guard.EXIT_OK)
+        self.assertTrue(any("event=pause" in l for l in lines), lines)
+        self.assertTrue(sent and all(isinstance(t, str) for t in sent))
+
+
+# ———————————————————————— P8 隐私扫描：句末地址不能漏 ————————————————————————
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "needs git and bash")
+class CheckPublicScan(TmpCase):
+    def scan(self, text, env_extra=None):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        with open(os.path.join(repo, "a.md"), "w") as fh:
+            fh.write(text)
+        env = dict(os.environ, CLAUDE_NET_GUARD_DENYLIST=os.path.join(self.tmp, "none"), **(env_extra or {}))
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "a.md"], cwd=repo, check=True)
+        return subprocess.run(["bash", os.path.join(ROOT, "scripts", "check_public.sh")], cwd=repo, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+    def test_address_at_end_of_sentence_is_reported(self):
+        # 地址分两段拼出来：写成字面量会被本仓库自己的隐私扫描拦下
+        addr = "8.8." + "4.4"
+        proc = self.scan("ssh to {}.\n".format(addr))
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn(addr, proc.stdout)
+
+    def test_large_text_file_is_scanned(self):
+        # 超过管道缓冲的大文件曾被当成二进制跳过；地址放在文件末尾
+        addr = "8.8." + "4.4"
+        proc = self.scan("filler line 203.0.113.1\n" * 120000 + "ssh to {}\n".format(addr))
+        self.assertEqual(proc.returncode, 1, proc.stdout[-500:])
+        self.assertIn(addr, proc.stdout)
+
+    def test_tool_failure_is_not_a_pass(self):
+        # 扫描中途出错（这里用一个必定失败的 awk）必须判失败，不能读到空结果就报“通过”
+        fake = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "awk"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 2\n")
+        os.chmod(os.path.join(fake, "awk"), 0o755)
+        proc = self.scan("nothing here\n", {"PATH": fake + os.pathsep + os.environ.get("PATH", "")})
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn("[+]", proc.stdout)
+
+    def test_version_strings_and_doc_addresses_pass(self):
+        proc = self.scan("version 1.2.3.4.5\nsee 203.0.113.9.\nbuild 5.6.7.8.9.10.11.12\n")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

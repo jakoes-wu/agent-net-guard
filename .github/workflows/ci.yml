@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS only: the guard and the killswitch use macOS tools (pf, launchd, route, lsof, osascript).
+        # If the arm64 runner cannot install Python 3.9, move that row to macos-13.
+        include:
+          - os: macos-latest
+            python: "3.9"
+          - os: macos-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install tools
+        run: python -m pip install pyflakes build twine
+      - name: Lint
+        run: python -m pyflakes src tests src/claude_net_guard/data/killswitch/killswitch-root
+      - name: Tests must not hard-code home directories
+        run: "! grep -rnE '/Users/|/home/' tests --include='*.py'"
+      - name: README must use absolute links
+        # README.md is also the PyPI project page, where relative links break.
+        run: |
+          if grep -noE '\]\([^)]+\)' README.md | grep -vE '\]\((https?://|#)'; then
+            echo 'README.md has relative links'; exit 1
+          fi
+      - name: Privacy scan
+        run: bash scripts/check_public.sh
+      - name: Shell syntax
+        run: |
+          sh -n src/claude_net_guard/data/claude
+          sh -n src/claude_net_guard/data/killswitch/install-root.sh
+      - name: Unit tests
+        # tests/run.py is not run here: it needs a real Clash Verge Rev with TUN on (see CONTRIBUTING.md).
+        run: python -m unittest -v tests.test_killswitch tests.test_public
+      - name: Build and install the package
+        run: |
+          python -m build
+          twine check --strict dist/*
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+          /tmp/venv/bin/claude-net-guard -h
+          /tmp/venv/bin/claude-killswitch -h
+          /tmp/venv/bin/claude-net-guard-setup -h
+          /tmp/venv/bin/claude-net-guard-setup killswitch-files --out /tmp/ks
+          ls -l /tmp/ks

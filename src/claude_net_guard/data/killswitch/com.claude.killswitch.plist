@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  claude 网络闸门 · 整机断网开关（A）的自检守护进程。
+  开机即自检一次（RunAtLoad），之后每 10 s 一次：规则被清掉或 pf 被关掉时装回，并比对 Clash 名单是否过期。
+  由 install-root.sh 复制到 /Library/LaunchDaemons/，以 root 运行，只执行 root 目录里的程序。
+  方案：仓库 claude-net-guard 的 docs/feature/feature-killswitch.md §5.1。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.claude.killswitch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/claude-killswitch/killswitch-root</string>
+    <string>selfcheck</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/claude-killswitch.log</string>
+</dict>
+</plist>
