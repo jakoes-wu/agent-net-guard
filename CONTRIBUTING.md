@@ -2,11 +2,11 @@
 
 **English** | [简体中文](#参与贡献)
 
-Thanks for your interest in claude-net-guard!
+Thanks for your interest in agent-net-guard!
 
 ## Ground rules
 
-- The wrapper `src/claude_net_guard/data/claude` is POSIX `sh`. The watchdog `guard.py` and the killswitch program
+- The wrapper `src/agent_net_guard/data/agent-shim` is POSIX `sh`. The watchdog `guard.py` and the killswitch program
   run with the system Python (`/usr/bin/python3`, 3.9 on current macOS): standard library only, no imports from
   the package, no newer APIs such as `str.removeprefix` or `list[str]` annotations.
 - Fail closed: when a check cannot be completed, pause or refuse instead of letting traffic through.
@@ -19,7 +19,7 @@ Thanks for your interest in claude-net-guard!
 
 ```sh
 /usr/bin/python3 -m unittest tests.test_public tests.test_killswitch   # unit tests, no network, no sudo
-python3 -m pyflakes src tests src/claude_net_guard/data/killswitch/killswitch-root
+python3 -m pyflakes src tests src/agent_net_guard/data/killswitch/killswitch-root
 bash scripts/check_public.sh                                            # privacy scan of tracked files
 ```
 
@@ -29,22 +29,24 @@ not run it:
 
 ```sh
 /usr/bin/python3 tests/run.py                 # all cases
-/usr/bin/python3 tests/run.py --skip T7,T15   # when other claude sessions are using the network
+/usr/bin/python3 tests/run.py --skip T7,T15,T17   # when other sessions are using the network
 ```
 
-T7 makes one direct connection over the physical interface; T15 runs the local multi-claude launchers.
+T7 makes one direct connection over the physical interface; T15 and T17 run the local multi-claude and multi-codex
+launchers. T18 needs tmux (it starts one private tmux server and makes no network connection) and is skipped
+without it.
 
 ## Releasing
 
-1. Open a release PR that bumps `__version__` in `src/claude_net_guard/__init__.py`, `guard.py` and
+1. Open a release PR that bumps `__version__` in `src/agent_net_guard/__init__.py`, `guard.py` and
    `killswitch_status.py` (the last two run without the package and keep their own copy), and moves the `Unreleased` section of `CHANGELOG.md` under the new
    version.
 2. After it is merged and CI on `main` passes, tag the merge commit and publish the release with your own
    credentials: `gh release create vX.Y.Z --notes-file ...` (a release created with the workflow token would not
    trigger the release workflows).
-3. The `Release assets` workflow uploads `claude-net-guard-vX.Y.Z.tar.gz` and `SHA256SUMS`; the `PyPI` workflow
+3. The `Release assets` workflow uploads `agent-net-guard-vX.Y.Z.tar.gz` and `SHA256SUMS`; the `PyPI` workflow
    publishes the package through Trusted Publishing (environment `pypi`). Both fail if `__version__` does not match
-   the tag. Check that `pipx install claude-net-guard` installs the new version.
+   the tag. Check that `pipx install agent-net-guard` installs the new version.
 4. If the commands shown in the demo changed, run `python3 scripts/make-assets.py` (needs Pillow) and commit the
    new `docs/assets/`.
 
@@ -60,11 +62,11 @@ T7 makes one direct connection over the physical interface; T15 runs the local m
 
 ## 参与贡献
 
-感谢关注 claude-net-guard！
+感谢关注 agent-net-guard！
 
 ### 基本规则
 
-- 包装脚本 `src/claude_net_guard/data/claude` 用 POSIX `sh`。看门狗 `guard.py` 和断网开关程序用系统 Python
+- 包装脚本 `src/agent_net_guard/data/agent-shim` 用 POSIX `sh`。看门狗 `guard.py` 和断网开关程序用系统 Python
   （`/usr/bin/python3`，当前 macOS 上是 3.9）运行：只用标准库，不 import 本包的其它模块，不用 `str.removeprefix`、
   `list[str]` 注解这类新 API。
 - 失败即关闭：检查做不完时宁可暂停或拒绝，也不放行流量。
@@ -76,7 +78,7 @@ T7 makes one direct connection over the physical interface; T15 runs the local m
 
 ```sh
 /usr/bin/python3 -m unittest tests.test_public tests.test_killswitch   # 单元测试，不联网、不用 sudo
-python3 -m pyflakes src tests src/claude_net_guard/data/killswitch/killswitch-root
+python3 -m pyflakes src tests src/agent_net_guard/data/killswitch/killswitch-root
 bash scripts/check_public.sh                                            # 对已跟踪文件做隐私扫描
 ```
 
@@ -85,19 +87,20 @@ TUN 网卡名），不改动 Clash。CI 不运行它：
 
 ```sh
 /usr/bin/python3 tests/run.py                 # 全部用例
-/usr/bin/python3 tests/run.py --skip T7,T15   # 有其它 claude 会话在用网时
+/usr/bin/python3 tests/run.py --skip T7,T15,T17   # 有其它会话在用网时
 ```
 
-T7 会经物理网卡直连一次；T15 会运行本机的 multi-claude 启动命令。
+T7 会经物理网卡直连一次；T15、T17 会运行本机的 multi-claude、multi-codex 启动命令。T18 需要 tmux（只起一个私有
+tmux 服务、不联网），没有 tmux 时跳过。
 
 ### 发版
 
-1. 开一个发版 PR：改 `src/claude_net_guard/__init__.py`、`guard.py`、`killswitch_status.py` 里的 `__version__`（后两个
+1. 开一个发版 PR：改 `src/agent_net_guard/__init__.py`、`guard.py`、`killswitch_status.py` 里的 `__version__`（后两个
    不经本包运行，各留一份），并把 `CHANGELOG.md` 的 `Unreleased` 一节移到新版本下。
 2. 合并且 `main` 上 CI 通过后，给合并提交打标签，用自己的凭据发布：`gh release create vX.Y.Z --notes-file ...`
    （用工作流令牌创建的发布不会触发发布工作流）。
-3. `Release assets` 工作流上传 `claude-net-guard-vX.Y.Z.tar.gz` 和 `SHA256SUMS`；`PyPI` 工作流经 Trusted Publishing
-   （环境 `pypi`）发布到 PyPI。`__version__` 与标签不一致时两者都会失败。最后确认 `pipx install claude-net-guard`
+3. `Release assets` 工作流上传 `agent-net-guard-vX.Y.Z.tar.gz` 和 `SHA256SUMS`；`PyPI` 工作流经 Trusted Publishing
+   （环境 `pypi`）发布到 PyPI。`__version__` 与标签不一致时两者都会失败。最后确认 `pipx install agent-net-guard`
    装到的是新版本。
 4. 演示里的命令有变化时，运行 `python3 scripts/make-assets.py`（需要 Pillow）并提交新的 `docs/assets/`。
 

@@ -23,16 +23,16 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
       - name: Build the source archive
         run: |
-          git archive --format=tar.gz --prefix="claude-net-guard-${TAG}/" -o "claude-net-guard-${TAG}.tar.gz" HEAD
-          sha256sum "claude-net-guard-${TAG}.tar.gz" > SHA256SUMS
+          git archive --format=tar.gz --prefix="agent-net-guard-${TAG}/" -o "agent-net-guard-${TAG}.tar.gz" HEAD
+          sha256sum "agent-net-guard-${TAG}.tar.gz" > SHA256SUMS
           cat SHA256SUMS
       - name: Check the archive
         # 包里必须有包代码，且 __version__ 与 tag（去掉前缀 v）一致，防止忘记改版本号就发布。
         run: |
           mkdir check
-          tar -xzf "claude-net-guard-${TAG}.tar.gz" -C check
-          test -f "check/claude-net-guard-${TAG}/src/claude_net_guard/__init__.py"
-          version="$(python3 -c 'import re, sys; print(re.search(r"__version__ = \"([^\"]+)\"", open(sys.argv[1]).read()).group(1))' "check/claude-net-guard-${TAG}/src/claude_net_guard/__init__.py")"
+          tar -xzf "agent-net-guard-${TAG}.tar.gz" -C check
+          test -f "check/agent-net-guard-${TAG}/src/agent_net_guard/__init__.py"
+          version="$(python3 -c 'import re, sys; print(re.search(r"__version__ = \"([^\"]+)\"", open(sys.argv[1]).read()).group(1))' "check/agent-net-guard-${TAG}/src/agent_net_guard/__init__.py")"
           test "v${version}" = "${TAG}" || { echo "__version__ ${version} does not match tag ${TAG}"; exit 1; }
       - name: Upload to the release
-        run: gh release upload "${TAG}" "claude-net-guard-${TAG}.tar.gz" SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
+        run: gh release upload "${TAG}" "agent-net-guard-${TAG}.tar.gz" SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"

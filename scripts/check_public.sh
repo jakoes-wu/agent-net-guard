@@ -3,7 +3,7 @@
 #
 # 前置:
 #   - 在本仓库 git 工作区内运行（依赖 git ls-files / git log）；需要 grep、awk、sort。
-#   - 可选本地黑名单：${CLAUDE_NET_GUARD_DENYLIST:-~/.config/claude-net-guard/public-blacklist.txt}，每行一个不区分
+#   - 可选本地黑名单：${AGENT_NET_GUARD_DENYLIST:-~/.config/agent-net-guard/public-blacklist.txt}，每行一个不区分
 #     大小写的字面量（用户名、邮箱、个人目录、主机别名等），# 开头为注释。黑名单放在仓库外：提交进来就等于公开了这些词。
 #     CI 里没有这个文件，只做 IPv4 白名单检查。
 #   - 不应被 source。
@@ -32,7 +32,7 @@ usage() {
   scripts/check_public.sh
   scripts/check_public.sh --history
   scripts/check_public.sh --history public-main
-  CLAUDE_NET_GUARD_DENYLIST=~/my-denylist scripts/check_public.sh
+  AGENT_NET_GUARD_DENYLIST=~/my-denylist scripts/check_public.sh
 
 退出码: 0 通过；1 发现问题（逐条打印 文件:行号: 命中值）；2 参数错误或不在 git 工作区。
 EOF
@@ -54,7 +54,7 @@ esac
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo '[!] 不在 git 工作区内' >&2; exit 2; }
 cd "${REPO_ROOT}"
-DENYLIST="${CLAUDE_NET_GUARD_DENYLIST:-${HOME}/.config/claude-net-guard/public-blacklist.txt}"
+DENYLIST="${AGENT_NET_GUARD_DENYLIST:-${HOME}/.config/agent-net-guard/public-blacklist.txt}"
 FAILED=0
 
 # 白名单判断：只放行明确无害的地址。新增白名单前先想清楚它会不会暴露真实环境。

@@ -1,24 +1,24 @@
 #!/bin/sh
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; umask 022
-# claude 网络闸门 · 整机断网开关（A）的 root 安装脚本。
+# clash-killswitch · 整机断网开关（A）的 root 安装脚本。
 #
 # 前置条件（方案 docs/feature/feature-killswitch.md §5.1“安装”）：
-#   - 只从 root 所有的暂存目录 /usr/local/libexec/claude-killswitch.staging/ 以 sudo 执行，无参数；
+#   - 只从 root 所有的暂存目录 /usr/local/libexec/clash-killswitch.staging/ 以 sudo 执行，无参数；
 #     暂存目录里的三个文件由用户在 /bin/zsh -f 里用“cat 源 | sudo tee 暂存”写入、审阅并核过哈希。
-#   - 本脚本不读安装源（pipx 包目录、claude-net-guard-setup killswitch-files 导出的目录都归普通用户可写，
-#     claude 会话能改），只从自己所在的暂存目录复制。
+#   - 本脚本不读安装源（pipx 包目录、agent-net-guard-setup killswitch-files 导出的目录都归普通用户可写，
+#     AI 工具会话能改），只从自己所在的暂存目录复制。
 #   - 所有命令写绝对路径：/opt/homebrew/bin、/usr/local/bin 常归普通用户，排在 /usr/bin 前会被劫持。
-# 做什么：核属主与权限（含解释器链）→ 复制到 /usr/local/libexec/claude-killswitch/ 与 /Library/LaunchDaemons/
-#        → 建设置目录 /Library/Application Support/claude-net-guard（root:wheel 755，方案 feature-public-release.md
+# 做什么：核属主与权限（含解释器链）→ 复制到 /usr/local/libexec/clash-killswitch/ 与 /Library/LaunchDaemons/
+#        → 建断网开关目录 /Library/Application Support/clash-killswitch（root:wheel 755，方案 feature-public-release.md
 #        §5.1 B）→ 加载守护进程 → 删暂存目录。不打开开关（打开是另一步：sudo …/killswitch-root on）。
 # 提示文字中英文各打一行：本脚本不接受参数、也不读设置文件，没法选语言（方案 §5.1 H）。
-# 卸载：sudo /usr/local/libexec/claude-killswitch/killswitch-root uninstall
+# 卸载：sudo /usr/local/libexec/clash-killswitch/killswitch-root uninstall
 set -eu
 
 case "${1:-}" in
   -h|--help)
-    /bin/echo "Usage: sudo /bin/sh /usr/local/libexec/claude-killswitch.staging/install-root.sh"
-    /bin/echo "用法：sudo /bin/sh /usr/local/libexec/claude-killswitch.staging/install-root.sh"
+    /bin/echo "Usage: sudo /bin/sh /usr/local/libexec/clash-killswitch.staging/install-root.sh"
+    /bin/echo "用法：sudo /bin/sh /usr/local/libexec/clash-killswitch.staging/install-root.sh"
     /bin/echo "Run it only from the root-owned staging directory, without arguments; see the operations manual."
     /bin/echo "只从 root 所有的暂存目录执行，无参数；步骤见操作手册。"
     exit 0 ;;
@@ -26,12 +26,12 @@ case "${1:-}" in
   *) /bin/echo "install-root.sh: takes no arguments, see -h / 不接受参数，见 -h" >&2; exit 2 ;;
 esac
 
-STAGING=/usr/local/libexec/claude-killswitch.staging
-DEST=/usr/local/libexec/claude-killswitch
-PLIST_DEST=/Library/LaunchDaemons/com.claude.killswitch.plist
-LABEL=com.claude.killswitch
+STAGING=/usr/local/libexec/clash-killswitch.staging
+DEST=/usr/local/libexec/clash-killswitch
+PLIST_DEST=/Library/LaunchDaemons/io.github.jakoes-wu.clash-killswitch.plist
+LABEL=io.github.jakoes-wu.clash-killswitch
 PY=/Library/Developer/CommandLineTools/usr/bin/python3
-CONFIG_DIR="/Library/Application Support/claude-net-guard"
+CONFIG_DIR="/Library/Application Support/clash-killswitch"
 
 # die 英文一句、中文一句，成对出现（单测 P14 检查）。
 die() { /bin/echo "install-root.sh: $1" >&2; /bin/echo "install-root.sh: $2" >&2; exit 1; }
@@ -58,7 +58,7 @@ check_owner() {
 check_owner /usr/local
 check_owner /usr/local/libexec
 check_owner "${STAGING}"
-for f in killswitch-root com.claude.killswitch.plist install-root.sh; do
+for f in killswitch-root io.github.jakoes-wu.clash-killswitch.plist install-root.sh; do
   [ -f "${STAGING}/${f}" ] || die "the staging directory lacks ${f}" "暂存目录缺 ${f}"
   check_owner "${STAGING}/${f}"
 done
@@ -90,7 +90,7 @@ if [ -e "${DEST}" ]; then check_owner "${DEST}"; else /bin/mkdir -m 755 "${DEST}
 # 用 cat 新建正式文件：不保留暂存文件的元数据（访问控制列表、属主）。
 /bin/cat "${STAGING}/killswitch-root" > "${DEST}/killswitch-root"
 /usr/sbin/chown root:wheel "${DEST}/killswitch-root"; /bin/chmod 755 "${DEST}/killswitch-root"; /bin/chmod -N "${DEST}/killswitch-root"
-/bin/cat "${STAGING}/com.claude.killswitch.plist" > "${PLIST_DEST}"
+/bin/cat "${STAGING}/io.github.jakoes-wu.clash-killswitch.plist" > "${PLIST_DEST}"
 /usr/sbin/chown root:wheel "${PLIST_DEST}"; /bin/chmod 644 "${PLIST_DEST}"; /bin/chmod -N "${PLIST_DEST}"
 
 # 设置目录：root:wheel 755，看门狗以普通用户身份能读不能写；设置文件由 killswitch-root config 写。
@@ -102,6 +102,14 @@ if /bin/launchctl print "system/${LABEL}" >/dev/null 2>&1; then
   /bin/launchctl bootout "system/${LABEL}"
 fi
 /bin/launchctl bootstrap system "${PLIST_DEST}"
+
+# 接管 0.1.0 旧版（方案 feature-agent-rename.md §5.1 F）：先用新锚点装好同样的规则并核过，再卸旧版；
+# 没有旧版时什么都不做。失败时新版这边已撤回、旧版仍在拦，暂存目录保留以便修好后重跑。
+if ! "${DEST}/killswitch-root" adopt-legacy; then
+  /bin/echo "install-root.sh: adopting the 0.1.0 install failed; the old version keeps running, see the manual" >&2
+  /bin/echo "install-root.sh: 接管 0.1.0 旧版失败；旧版仍在运行，按手册排查" >&2
+  exit 1
+fi
 
 /bin/rm -rf "${STAGING}"
 /bin/echo "Installed. Check the hashes: /usr/bin/shasum -a 256 ${DEST}/killswitch-root ${PLIST_DEST}"

@@ -26,16 +26,16 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PKG = os.path.join(ROOT, "src", "claude_net_guard")
+PKG = os.path.join(ROOT, "src", "agent_net_guard")
 KS_ROOT_PATH = os.path.join(PKG, "data", "killswitch", "killswitch-root")
 CJK = re.compile("[一-鿿]")
 SYS_PY = "/usr/bin/python3"
 
-# 被测模块在 import 时就按环境变量与 ~/.config/claude-net-guard/lang 定下输出语言；
+# 被测模块在 import 时就按环境变量与 ~/.config/agent-net-guard/lang 定下输出语言；
 # 先固定成英文，免得本机切到中文后，按英文断言的用例失败。
-os.environ["CLAUDE_NET_GUARD_LANG"] = "en"
+os.environ["AGENT_NET_GUARD_LANG"] = "en"
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from claude_net_guard import setup_cmd  # noqa: E402
+from agent_net_guard import setup_cmd  # noqa: E402
 
 
 def load(name, path):
@@ -158,7 +158,7 @@ class KsConfigCase(TmpCase):
         super().setUp()
         self.saved = {k: getattr(ks, k) for k in ("CONFIG_DIR", "CONFIG_PATH", "ensure_state_dir",
                                                     "acquire_user_lock", "log", "LANG")}
-        ks.CONFIG_DIR = os.path.join(self.tmp, "claude-net-guard")
+        ks.CONFIG_DIR = os.path.join(self.tmp, "clash-killswitch")
         ks.CONFIG_PATH = ks.CONFIG_DIR + "/config.json"
         ks.ensure_state_dir = lambda: None
         ks.acquire_user_lock = lambda: mock.Mock()
@@ -303,15 +303,15 @@ class P6InstallShim(TmpCase):
         os.makedirs(target)
         with open(os.path.join(target, "claude"), "w") as fh:
             fh.write("old wrapper\n")
-        os.symlink("/nonexistent/claude-net-guard", os.path.join(target, "claude-net-guard"))
+        os.symlink("/nonexistent/agent-net-guard", os.path.join(target, "agent-net-guard"))
         rc, out, _ = self.run_setup("install-shim", "--dir", target)
         self.assertEqual(rc, 0)
         names = sorted(os.listdir(target))
         baks = [n for n in names if ".bak." in n]
         self.assertEqual(len(baks), 2, names)
-        link_bak = [n for n in baks if n.startswith("claude-net-guard.bak.")][0]
+        link_bak = [n for n in baks if n.startswith("agent-net-guard.bak.")][0]
         self.assertTrue(os.path.islink(os.path.join(target, link_bak)))   # 软链原样备份，不跟随
-        for name, rel in setup_cmd.SHIM_FILES:
+        for name, rel in [(p, setup_cmd.WRAPPER_SRC) for p in setup_cmd.PROGRAMS] + list(setup_cmd.SHIM_FILES):
             dest = os.path.join(target, name)
             self.assertEqual(setup_cmd.sha256(dest), setup_cmd.sha256(os.path.join(PKG, rel)))
             self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o755)
@@ -320,15 +320,42 @@ class P6InstallShim(TmpCase):
         self.assertEqual(len([n for n in os.listdir(target) if ".bak." in n]), 2)
         rc, _, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
         self.assertEqual(rc, 0)
-        with open(os.path.join(target, "claude-killswitch"), "a") as fh:
+        with open(os.path.join(target, "clash-killswitch"), "a") as fh:
             fh.write("# changed\n")
         rc, out, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
         self.assertEqual(rc, 1)
-        self.assertIn("claude-killswitch", out)
+        self.assertIn("clash-killswitch", out)
         # PATH 里第一个 claude 不是 DIR 里的：同样判不合格
         self.run_setup("install-shim", "--dir", target)
         rc, out, _ = self.run_setup("install-shim", "--dir", target, "--check", path="/usr/bin:/bin")
         self.assertEqual(rc, 1)
+
+    def test_programs_option(self):
+        target = os.path.join(self.tmp, "bin")
+        rc, _, _ = self.run_setup("install-shim", "--dir", target, "--programs", "claude")
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(target, "claude")))
+        self.assertFalse(os.path.exists(os.path.join(target, "codex")))
+        rc, _, err = self.run_setup("install-shim", "--dir", target, "--programs", "claude,gemini")
+        self.assertEqual(rc, 2)
+        self.assertIn("gemini", err)
+        # 只装了 claude 时，--check 只核 claude，不因 codex 不在而判失败
+        rc, _, _ = self.run_setup("install-shim", "--dir", target, "--programs", "claude", "--check",
+                                  path=target + ":/usr/bin:/bin")
+        self.assertEqual(rc, 0)
+
+    def test_check_flags_legacy_dir(self):
+        target = os.path.join(self.tmp, "bin")
+        legacy = os.path.join(self.tmp, "legacy")
+        os.makedirs(legacy)
+        self.run_setup("install-shim", "--dir", target)
+        with mock.patch.object(setup_cmd, "LEGACY_SHIM_DIR", legacy):
+            rc, out, _ = self.run_setup("install-shim", "--dir", target, "--check",
+                                        path=target + ":" + legacy + ":/usr/bin:/bin")
+            self.assertEqual(rc, 1)
+            self.assertIn(legacy, out)
+            rc, _, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
+            self.assertEqual(rc, 0)
 
     def test_killswitch_files(self):
         out_dir = os.path.join(self.tmp, "ks")
@@ -346,21 +373,21 @@ class P6bStandaloneCopies(TmpCase):
     def test_copies_run_without_package(self):
         target = os.path.join(self.tmp, "bin")
         capture(setup_cmd.main, ["install-shim", "--dir", target])
-        env = {"PATH": "/usr/bin:/bin", "HOME": self.tmp, "CLAUDE_NET_GUARD_LANG": "en",
-               "CLAUDE_NET_GUARD_SOCK": os.path.join(self.tmp, "missing.sock")}
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.tmp, "AGENT_NET_GUARD_LANG": "en",
+               "AGENT_NET_GUARD_SOCK": os.path.join(self.tmp, "missing.sock")}
         cwd = self.tmp   # 不在仓库里运行，确保 import 不到包
-        r = subprocess.run([SYS_PY, os.path.join(target, "claude-net-guard"), "-h"], env=env, cwd=cwd,
+        r = subprocess.run([SYS_PY, os.path.join(target, "agent-net-guard"), "-h"], env=env, cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = subprocess.run([SYS_PY, os.path.join(target, "claude-net-guard"), "check"], env=env, cwd=cwd,
+        r = subprocess.run([SYS_PY, os.path.join(target, "agent-net-guard"), "check"], env=env, cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot reach the Clash controller", r.stderr.decode())
-        r = subprocess.run([SYS_PY, os.path.join(target, "claude-killswitch"), "-h"], env=env, cwd=cwd,
+        r = subprocess.run([SYS_PY, os.path.join(target, "clash-killswitch"), "-h"], env=env, cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stderr)
         if not os.path.exists(ckst.STATUS_PATH):
-            r = subprocess.run([SYS_PY, os.path.join(target, "claude-killswitch"), "status"], env=env, cwd=cwd,
+            r = subprocess.run([SYS_PY, os.path.join(target, "clash-killswitch"), "status"], env=env, cwd=cwd,
                                stdout=subprocess.PIPE)
             self.assertEqual(r.returncode, 0)
             self.assertIn("not installed", r.stdout.decode())
@@ -370,12 +397,12 @@ class P6bStandaloneCopies(TmpCase):
             tree = ast.parse(open(os.path.join(PKG, name), encoding="utf-8").read())
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    self.assertFalse(any(a.name.startswith("claude_net_guard") for a in node.names), name)
+                    self.assertFalse(any(a.name.startswith("agent_net_guard") for a in node.names), name)
                 if isinstance(node, ast.ImportFrom):
-                    self.assertFalse(node.level or (node.module or "").startswith("claude_net_guard"), name)
+                    self.assertFalse(node.level or (node.module or "").startswith("agent_net_guard"), name)
 
     def test_versions_match(self):
-        from claude_net_guard import __version__
+        from agent_net_guard import __version__
         self.assertEqual(guard.__version__, __version__)
         self.assertEqual(ckst.__version__, __version__)
 
@@ -410,24 +437,24 @@ class P11Language(TmpCase):
         lang_file = self.write("lang", "zh\n")
         for mod in (guard, ckst, setup_cmd):
             with mock.patch.object(mod, "LANG_FILE", lang_file):
-                with mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": ""}):
+                with mock.patch.dict(os.environ, {"AGENT_NET_GUARD_LANG": ""}):
                     got = mod.resolve_lang()
                     self.assertEqual(got[0] if isinstance(got, tuple) else got, "zh")
-                with mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": "en"}):
+                with mock.patch.dict(os.environ, {"AGENT_NET_GUARD_LANG": "en"}):
                     got = mod.resolve_lang()
                     self.assertEqual(got[0] if isinstance(got, tuple) else got, "en")   # 环境变量优先
-                with mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": "fr"}):
+                with mock.patch.dict(os.environ, {"AGENT_NET_GUARD_LANG": "fr"}):
                     got = mod.resolve_lang()
                     self.assertEqual(got[0] if isinstance(got, tuple) else got, "en")   # 非法取值按英文
             with mock.patch.object(mod, "LANG_FILE", os.path.join(self.tmp, "none")), \
-                    mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": ""}):
+                    mock.patch.dict(os.environ, {"AGENT_NET_GUARD_LANG": ""}):
                 got = mod.resolve_lang()
                 self.assertEqual(got[0] if isinstance(got, tuple) else got, "en")       # 缺省英文
 
     def test_setup_lang_writes_file(self):
         lang_file = os.path.join(self.tmp, "cfg", "lang")
         with mock.patch.object(setup_cmd, "LANG_FILE", lang_file), \
-                mock.patch.dict(os.environ, {"CLAUDE_NET_GUARD_LANG": ""}):
+                mock.patch.dict(os.environ, {"AGENT_NET_GUARD_LANG": ""}):
             rc, _, _ = capture(setup_cmd.main, ["lang", "zh"])
             self.assertEqual(rc, 0)
             self.assertEqual(open(lang_file).read(), "zh\n")
@@ -439,12 +466,15 @@ class P11Language(TmpCase):
     def test_wrapper_reads_lang(self):
         # 包装脚本只认 zh：找不到真正的 claude 时的提示按语言输出
         for value, want in (("zh", "找不到真正的 claude"), ("fr", "cannot find the real claude")):
-            os.makedirs(os.path.join(self.tmp, ".config", "claude-net-guard"), exist_ok=True)
-            with open(os.path.join(self.tmp, ".config", "claude-net-guard", "lang"), "w") as fh:
+            os.makedirs(os.path.join(self.tmp, ".config", "agent-net-guard"), exist_ok=True)
+            with open(os.path.join(self.tmp, ".config", "agent-net-guard", "lang"), "w") as fh:
                 fh.write(value + "\n")
             empty = os.path.join(self.tmp, "empty")
             os.makedirs(empty, exist_ok=True)
-            r = subprocess.run(["/bin/sh", os.path.join(PKG, "data", "claude")],
+            wrapper = os.path.join(self.tmp, "wbin", "claude")
+            os.makedirs(os.path.dirname(wrapper), exist_ok=True)
+            shutil.copy(os.path.join(PKG, "data", "agent-shim"), wrapper)
+            r = subprocess.run(["/bin/sh", wrapper],
                                env={"PATH": empty, "HOME": self.tmp}, stderr=subprocess.PIPE)
             self.assertEqual(r.returncode, 127)
             self.assertIn(want, r.stderr.decode())
@@ -565,7 +595,7 @@ class P14NoMissedTranslation(unittest.TestCase):
             self.assertEqual(cjk_strings_outside_msgs(path), [], name)
 
     def test_wrapper_cjk_only_in_zh_branch(self):
-        lines = open(os.path.join(PKG, "data", "claude"), encoding="utf-8").read().splitlines()
+        lines = open(os.path.join(PKG, "data", "agent-shim"), encoding="utf-8").read().splitlines()
         for i, line in enumerate(lines):
             code = re.sub(r"\s+#.*$", "", line)   # 行尾注释不查
             if CJK.search(code) and not line.lstrip().startswith("#"):
@@ -636,7 +666,7 @@ class P15BrokenText(TmpCase):
 class WatchLoop(TmpCase):
     """把 cmd_watch 依赖的外部调用全部换成替身，跑若干轮完整检查后让父进程“变化”使循环退出。"""
 
-    def run_watch(self, rounds, status_reasons, msgs=None):
+    def run_watch(self, rounds, status_reasons, msgs=None, tree=None, violations=None, signals=None):
         root = 424242
         log = os.path.join(self.tmp, "g.log")
         ppids = [root] * rounds + [1]
@@ -656,11 +686,14 @@ class WatchLoop(TmpCase):
             mock.patch.object(guard, "Notifier", return_value=notifier),
             mock.patch.object(guard, "EventWaiter", side_effect=OSError("no route socket in tests")),
             mock.patch.object(guard, "find_mihomo_pid", return_value=None),
-            mock.patch.object(guard, "process_tree", return_value=([], set())),
-            mock.patch.object(guard, "signal_all"),
+            (mock.patch.object(guard, "process_tree", side_effect=tree) if callable(tree) else
+             mock.patch.object(guard, "process_tree", return_value=tree or guard.ProcTree([], set(), {}))),
+            mock.patch.object(guard, "signal_all",
+                              side_effect=(lambda pids, sig: signals.append((sorted(pids), sig))) if signals is not None
+                              else None),
             mock.patch.object(guard, "load_own_servers", return_value=(frozenset(), "missing")),
             mock.patch.object(guard, "check_status", side_effect=fake_status),
-            mock.patch.object(guard, "find_violations", return_value=([], [])),
+            mock.patch.object(guard, "find_violations", return_value=violations or ([], [], [])),
             mock.patch.object(guard, "read_killswitch_alert", return_value=(None, {}, None)),
             mock.patch.dict(guard.MSGS, msgs or {}),
         ]
@@ -679,12 +712,281 @@ class WatchLoop(TmpCase):
         self.assertEqual(sum("own_servers_config" in l for l in lines), 1, lines)
         self.assertTrue(any("watch_stop" in l for l in lines))
 
+    def codex_kill(self, direct_pid):
+        # codex 形态：包装 100 → HUD node 201 → codex.js node 202 → 原生 203（有连接）→ 工具 204
+        tree = guard.ProcTree([201, 202, 203, 204], {201}, {100: [201], 201: [202], 202: [203], 203: [204]})
+        sockets = [(203, "127.0.0.1", 50000, "127.0.0.1", 7897),
+                   (direct_pid, "192.0.2.5", 50001, "203.0.113.9", 443)]
+        violations = ([(direct_pid, "PID {} direct".format(direct_pid))], [], sockets)
+        signals = []
+        rc, lines, _ = self.run_watch(2, [], tree=tree, violations=violations, signals=signals)
+        self.assertEqual(rc, guard.EXIT_OK)
+        return lines, [s for s in signals if s[1] == guard.signal.SIGKILL]
+
+    def test_codex_native_direct_kills_session(self):
+        lines, kills = self.codex_kill(203)
+        self.assertIn(([201, 202, 203, 204], guard.signal.SIGKILL), kills)
+        self.assertTrue(any("event=kill_session" in l and "chain=[201, 202, 203]" in l for l in lines), lines)
+
+    def test_codex_tool_direct_kills_only_tool(self):
+        lines, kills = self.codex_kill(204)
+        self.assertTrue(kills and all(k == ([204], guard.signal.SIGKILL) for k in kills), kills)
+        self.assertTrue(any("event=kill_proc" in l for l in lines), lines)
+
+    def test_pause_stops_tmux_server_first(self):
+        # tmux 会把被停的窗格放开，所以必须先停跟随中的 tmux 服务（500），再停窗格里的程序；退出时结束后放开服务
+        tree = guard.ProcTree([501, 502], {501}, {500: [501], 501: [502]})
+
+        def fake_tree(root, me, followed=None):
+            followed[500] = "/x/codex-hud/tmux/t.sock"
+            return tree
+        signals = []
+        server_args = "tmux -S /x/codex-hud/tmux/t.sock -f /dev/null new-session -d -s h"
+        with mock.patch.object(guard, "run_cmd",
+                               side_effect=lambda cmd, *a, **k: server_args if cmd[:3] == ["ps", "-o", "args="] else None):
+            rc, lines, _ = self.run_watch(2, [guard.Msg("tun_disabled")], signals=signals, tree=fake_tree)
+        self.assertEqual(rc, guard.EXIT_OK)
+        stops = [s for s in signals if s[1] == guard.signal.SIGSTOP]
+        self.assertEqual(stops[0], ([500], guard.signal.SIGSTOP))
+        self.assertEqual(stops[1], ([501, 502], guard.signal.SIGSTOP))
+        kill = signals.index(([501, 502], guard.signal.SIGKILL))
+        self.assertEqual(signals[kill + 1], ([500], guard.signal.SIGCONT))
+        # 服务 PID 已被别的进程复用：放开时核对命令行不符，不发 SIGCONT
+        signals = []
+        with mock.patch.object(guard, "run_cmd", side_effect=lambda cmd, *a, **k: "/usr/bin/other" if cmd[:3] == ["ps", "-o", "args="] else None):
+            self.run_watch(2, [guard.Msg("tun_disabled")], signals=signals, tree=fake_tree)
+        self.assertNotIn(([500], guard.signal.SIGCONT), signals)
+        # ps 本身失败（返回 None）：拿不到命令行也要放开，否则 HUD 会话会一直停着
+        signals = []
+        with mock.patch.object(guard, "run_cmd", return_value=None):
+            self.run_watch(2, [guard.Msg("tun_disabled")], signals=signals, tree=fake_tree)
+        kill = signals.index(([501, 502], guard.signal.SIGKILL))
+        self.assertEqual(signals[kill + 1], ([500], guard.signal.SIGCONT))
+
+    def test_crash_while_paused_cleans_up(self):
+        # 看门狗主循环中途抛异常：仍要结束暂停中的进程树并放开 tmux 服务，不能留下永久停住的进程
+        tree = guard.ProcTree([501, 502], {501}, {500: [501], 501: [502]})
+        calls = []
+
+        def fake_tree(root, me, followed=None):
+            calls.append(1)
+            if len(calls) > 1:
+                raise RuntimeError("ps broke")
+            followed[500] = "/x/codex-hud/tmux/t.sock"
+            return tree
+        signals = []
+        server_args = "tmux -S /x/codex-hud/tmux/t.sock -f /dev/null new-session -d -s h"
+        with mock.patch.object(guard, "run_cmd",
+                               side_effect=lambda cmd, *a, **k: server_args if cmd[:3] == ["ps", "-o", "args="] else None):
+            with self.assertRaises(RuntimeError):
+                self.run_watch(4, [guard.Msg("tun_disabled")], signals=signals, tree=fake_tree)
+        kill = signals.index(([501, 502], guard.signal.SIGKILL))
+        self.assertEqual(signals[kill + 1], ([500], guard.signal.SIGCONT))
+
     def test_broken_text_does_not_crash_watch(self):
         bad = {"paused": ("{nope}", "{nope}"), "tun_disabled": ("{x", "{x"), "paren": ("}", "}")}
         rc, lines, sent = self.run_watch(4, [guard.Msg("tun_disabled")], bad)
         self.assertEqual(rc, guard.EXIT_OK)
         self.assertTrue(any("event=pause" in l for l in lines), lines)
         self.assertTrue(sent and all(isinstance(t, str) for t in sent))
+
+
+# ———————————————————————— R3 包装脚本：claude / codex、嵌套与 Codex HUD ————————————————————————
+
+FAKE_GUARD = """#!/usr/bin/python3
+import os, sys
+with open(os.environ["T_RECORD"], "a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "check":
+    sys.exit(0 if os.environ.get("T_COMPLIANT") == "1" else 1)
+"""
+
+
+class R3Wrapper(TmpCase):
+    """临时目录：wbin（包装脚本 + 假看门狗）→ hud（假 HUD 包装，指回 wbin/codex）→ real（假 claude / codex）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.wbin = os.path.realpath(os.path.join(self.tmp, "wbin"))
+        os.makedirs(self.wbin)
+        for name in ("claude", "codex", "gemini"):
+            shutil.copy(os.path.join(PKG, "data", "agent-shim"), os.path.join(self.wbin, name))
+            os.chmod(os.path.join(self.wbin, name), 0o755)
+        self.write("wbin/agent-net-guard", FAKE_GUARD, 0o755)
+        self.record = os.path.join(self.tmp, "record")
+        self.hud_hit = os.path.join(self.tmp, "hud-hit")
+        # 假 HUD：仿 ~/.local/bin/codex，先导出 CODEX_HUD_CODEX_BIN（指回包装脚本），再运行它
+        self.write("hud/codex", "#!/bin/sh\n# Managed by Codex HUD\nexport CODEX_HUD_CODEX_BIN={w}/codex\n"
+                                "echo hit >> {h}\nexec \"$CODEX_HUD_CODEX_BIN\" \"$@\"\n".format(w=self.wbin, h=self.hud_hit),
+                   0o755)
+        for name, rc in (("claude", 7), ("codex", 9)):
+            self.write("real/" + name, "#!/bin/sh\necho REAL-{n} \"$@\"\nexit {rc}\n".format(n=name, rc=rc), 0o755)
+
+    @staticmethod
+    def slurp(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def run_wrapper(self, name, compliant=True, extra_env=None, hud=True):
+        path = [self.wbin] + ([os.path.join(self.tmp, "hud")] if hud else []) + [os.path.join(self.tmp, "real"),
+                                                                                  "/usr/bin", "/bin"]
+        env = {"PATH": ":".join(path), "HOME": self.tmp, "T_RECORD": self.record,
+               "T_COMPLIANT": "1" if compliant else "0", "AGENT_NET_GUARD_LANG": "en"}
+        env.update(extra_env or {})
+        r = subprocess.run(["/bin/sh", os.path.join(self.wbin, name), "--x"], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=20)
+        calls = self.slurp(self.record).splitlines() if os.path.exists(self.record) else []
+        return r, calls
+
+    def test_claude_compliant(self):
+        r, calls = self.run_wrapper("claude", hud=False)
+        self.assertEqual(r.returncode, 7)
+        self.assertIn(b"REAL-claude --x", r.stdout)
+        self.assertEqual(calls[0], "check --prog claude")
+        self.assertTrue(calls[1].startswith("watch --prog claude --root "))
+
+    def test_refused(self):
+        r, calls = self.run_wrapper("codex", compliant=False)
+        self.assertEqual(r.returncode, 75)
+        self.assertEqual(calls, ["check --prog codex"])
+        self.assertNotIn(b"REAL", r.stdout)
+
+    def test_other_name(self):
+        r, calls = self.run_wrapper("gemini")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(calls, [])
+
+    def test_hud_loop_goes_through_once(self):
+        # 包装 → HUD → 包装（嵌套，外层是活着的祖先）→ 跳过 HUD → 真 codex；只检查一次、只起一个看门狗
+        r, calls = self.run_wrapper("codex")
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn(b"REAL-codex --x", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["check", "watch"])
+        self.assertEqual(self.slurp(self.hud_hit).count("hit"), 1)
+
+    def test_stale_active_still_checks(self):
+        # 继承来的 AGENT_NET_GUARD_ACTIVE 指向不存在的进程：照常检查，但仍跳过 HUD 包装
+        r, calls = self.run_wrapper("codex", extra_env={"AGENT_NET_GUARD_ACTIVE": "99999999"})
+        self.assertEqual(r.returncode, 9)
+        self.assertEqual(calls[0], "check --prog codex")
+        self.assertFalse(os.path.exists(self.hud_hit))
+        r, _ = self.run_wrapper("codex", compliant=False, extra_env={"AGENT_NET_GUARD_ACTIVE": str(os.getpid())})
+        self.assertEqual(r.returncode, 75)   # 本测试进程是祖先但不是包装脚本：不算嵌套
+
+    def test_depth_limit(self):
+        r, calls = self.run_wrapper("claude", extra_env={"AGENT_NET_GUARD_DEPTH": "4"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"nested too deeply", r.stderr)
+        self.assertEqual(calls, [])
+
+    def test_off_switch(self):
+        r, calls = self.run_wrapper("claude", compliant=False, extra_env={"AGENT_NET_GUARD": "off"}, hud=False)
+        self.assertEqual(r.returncode, 7)
+        self.assertIn(b"AGENT_NET_GUARD=off", r.stderr)
+        self.assertEqual(calls, [])
+
+
+# ———————————————————————— R4 主进程链 ————————————————————————
+
+class R4MainChain(unittest.TestCase):
+    def test_claude_shape(self):
+        # 包装 → claude（有连接，一个子进程 bash）：只有第一层
+        children = {100: [101], 101: [102]}
+        ends = set()
+        self.assertEqual(guard.main_chain({101}, children, {101}, ends), {101})
+        self.assertEqual(ends, {101})
+
+    def test_codex_shape(self):
+        # HUD node → codex.js node → 原生 codex（有连接）→ 工具 bash
+        children = {201: [202], 202: [203], 203: [204]}
+        self.assertEqual(guard.main_chain({201}, children, {203}, set()), {201, 202, 203})
+
+    def test_loopback_only_counts_as_connection(self):
+        # 监听端口模式：原生程序只有 127.0.0.1 的连接，同样算有连接，停在第三层（conn_pids 由调用方含回环算出）
+        children = {201: [202], 202: [203], 203: [204]}
+        self.assertNotIn(204, guard.main_chain({201}, children, {203}, set()))
+
+    def test_ends_remembered(self):
+        children = {201: [202], 202: [203], 203: [204]}
+        ends = {203}
+        self.assertEqual(guard.main_chain({201}, children, set(), ends), {201, 202, 203})
+
+    def test_branching_stops(self):
+        children = {201: [202, 205]}
+        self.assertEqual(guard.main_chain({201}, children, set(), set()), {201})
+
+
+# ———————————————————————— R5 HUD 私有 tmux 子树 ————————————————————————
+
+class R5HudTmux(unittest.TestCase):
+    SOCK = "/h/u/.codex/codex-hud/tmux/codex-hud-1.sock"
+
+    def table(self, rows):
+        return "\n".join("{} {} {}".format(*r) for r in rows) + "\n"
+
+    def base_rows(self, client=True, server_args=None):
+        rows = [(10, 1, "/bin/sh /w/codex"),        # 包装脚本 = root
+                (11, 10, "node /x/cli.mjs"),
+                (99, 10, "/usr/bin/python3 /w/agent-net-guard watch --prog codex --root 10")]   # 看门狗自身
+        if client:
+            rows.append((12, 11, "tmux -S {} attach -t codex-hud-1".format(self.SOCK)))
+        rows += [(50, 1, server_args or "tmux -S {} -f /dev/null new-session -d -s codex-hud-1 node cli.mjs __run-codex"
+                  .format(self.SOCK)),
+                 (51, 50, "node /x/cli.mjs __run-codex --x"),
+                 (52, 51, "node /y/codex.js"),
+                 (53, 52, "/y/vendor/codex"),
+                 (54, 50, "node /x/render-cli.mjs"),          # 面板
+                 (60, 1, "tmux new-session -d -s mine"),        # 用户自己的 tmux
+                 (61, 60, "zsh")]
+        return rows
+
+    def tree(self, rows, followed):
+        with mock.patch.object(guard, "run_cmd", return_value=self.table(rows)):
+            return guard.process_tree(10, 99, followed)
+
+    def test_follow_and_scope(self):
+        followed = {}
+        t = self.tree(self.base_rows(), followed)
+        self.assertEqual(followed, {50: self.SOCK})
+        self.assertEqual(t.new_servers, [(50, self.SOCK)])
+        self.assertEqual(set(t.pids), {11, 12, 51, 52, 53, 54})
+        self.assertNotIn(50, t.pids)        # 服务本身不暂停
+        self.assertNotIn(61, t.pids)        # 用户自己的 tmux 不管
+        self.assertNotIn(99, t.pids)        # 看门狗自身不管
+        self.assertEqual(t.tops, {11, 51})  # 面板 54 不是 top
+
+    def test_keep_following_without_client(self):
+        followed = {}
+        self.tree(self.base_rows(), followed)
+        t = self.tree(self.base_rows(client=False), followed)
+        self.assertIn(53, t.pids)
+        self.assertEqual(t.new_servers, [])
+
+    def test_pid_reuse_drops(self):
+        followed = {}
+        self.tree(self.base_rows(), followed)
+        rows = [r for r in self.base_rows(client=False) if r[0] != 50] + [(50, 1, "/usr/sbin/somethingelse")]
+        t = self.tree(rows, followed)
+        self.assertEqual(followed, {})
+        self.assertNotIn(53, t.pids)
+
+    def test_user_socket_not_followed(self):
+        rows = [r for r in self.base_rows(client=False)]
+        rows.append((12, 11, "tmux -S /tmp/x.sock attach"))
+        rows.append((70, 1, "tmux -S /tmp/x.sock new-session -d"))
+        rows.append((71, 70, "zsh"))
+        followed = {}
+        t = self.tree(rows, followed)
+        self.assertEqual(followed, {})
+        self.assertNotIn(71, t.pids)
+
+    def test_socket_with_space_skipped(self):
+        sock = "/h/a b/.codex/codex-hud/tmux/codex-hud-1.sock"
+        rows = self.base_rows(client=False) + [(12, 11, "tmux -S {} attach".format(sock))]
+        followed = {}
+        t = self.tree(rows, followed)
+        self.assertTrue(t.hud_skipped)
+        self.assertEqual(followed, {})
 
 
 # ———————————————————————— P8 隐私扫描：句末地址不能漏 ————————————————————————
@@ -697,7 +999,7 @@ class CheckPublicScan(TmpCase):
         os.makedirs(repo)
         with open(os.path.join(repo, "a.md"), "w") as fh:
             fh.write(text)
-        env = dict(os.environ, CLAUDE_NET_GUARD_DENYLIST=os.path.join(self.tmp, "none"), **(env_extra or {}))
+        env = dict(os.environ, AGENT_NET_GUARD_DENYLIST=os.path.join(self.tmp, "none"), **(env_extra or {}))
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "add", "a.md"], cwd=repo, check=True)
         return subprocess.run(["bash", os.path.join(ROOT, "scripts", "check_public.sh")], cwd=repo, env=env,

@@ -2,20 +2,22 @@
 """整机断网开关（A）root 程序的纯函数单元测试（方案 docs/feature/feature-killswitch.md §8 U1–U6）。
 
 前置条件：macOS 自带 /usr/bin/python3（3.9）即可；不需要 sudo，不碰 pf、网络、launchd 和任何系统文件。
-只加载 src/claude_net_guard/data/killswitch/killswitch-root 模块（它的 main 只在 __main__ 下执行），调用解析 / 合并 / 规则生成等纯函数。
+只加载 src/agent_net_guard/data/killswitch/killswitch-root 模块（它的 main 只在 __main__ 下执行），调用解析 / 合并 / 规则生成等纯函数。
 运行：/usr/bin/python3 -m unittest -v tests/test_killswitch.py   （在仓库根目录）
 """
 
 import importlib.machinery
+import json
 import ipaddress
 import importlib.util
 import os
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KS_PATH = os.path.join(ROOT, "src", "claude_net_guard", "data", "killswitch", "killswitch-root")
+KS_PATH = os.path.join(ROOT, "src", "agent_net_guard", "data", "killswitch", "killswitch-root")
 _loader = importlib.machinery.SourceFileLoader("killswitch_root", KS_PATH)
 _spec = importlib.util.spec_from_loader("killswitch_root", _loader)
 ks = importlib.util.module_from_spec(_spec)
@@ -385,12 +387,12 @@ class L1AllowEntries(unittest.TestCase):
 
 
 class L2ListCommand(unittest.TestCase):
-    """方案 §8 L2：claude-killswitch list 对各种状态文件的输出（把 STATUS_PATH 指向临时文件）。"""
+    """方案 §8 L2：clash-killswitch list 对各种状态文件的输出（把 STATUS_PATH 指向临时文件）。"""
 
     @classmethod
     def setUpClass(cls):
         loader = importlib.machinery.SourceFileLoader(
-            "claude_killswitch", os.path.join(ROOT, "src", "claude_net_guard", "killswitch_status.py"))
+            "claude_killswitch", os.path.join(ROOT, "src", "agent_net_guard", "killswitch_status.py"))
         spec = importlib.util.spec_from_loader("claude_killswitch", loader)
         cls.ck = importlib.util.module_from_spec(spec)
         loader.exec_module(cls.ck)
@@ -448,6 +450,187 @@ class L2ListCommand(unittest.TestCase):
         rc, out = self.run_list(None)
         self.assertEqual(rc, 0)
         self.assertIn("未安装", out)
+
+
+# ———————————————————————— R11 接管 0.1.0 旧装（方案 feature-agent-rename.md §8 R11）————————————————————————
+
+class R11AdoptLegacy(unittest.TestCase):
+    """在临时根目录里伪造新旧两套布局，外部命令（pfctl / launchctl）用假的 run 记录，不碰真实系统。"""
+
+    PATHS = ("BASE_DIR", "STATE_DIR", "CONFIG_DIR", "CONFIG_PATH", "INTENT_PATH", "ALLOW_PATH", "EXTRA_PATH",
+             "TOKEN_PATH", "LOCK_PATH", "EXPECTED_PATH", "RULES_PATH", "LEGACY_PLIST", "LEGACY_LIBEXEC_DIR",
+             "LEGACY_STATE_DIR", "LEGACY_CONFIG_DIR", "LEGACY_STATUS_PATH")
+    FUNCS = ("run", "log", "check_rules", "ensure_state_dir", "CONFIG_OWNER_UID", "LANG")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        t = self.tmp = self._tmp.name
+        self.saved = {k: getattr(ks, k) for k in self.PATHS + self.FUNCS}
+        ks.BASE_DIR = t + "/new"
+        ks.STATE_DIR = ks.BASE_DIR + "/state"
+        ks.CONFIG_DIR = ks.BASE_DIR
+        ks.CONFIG_PATH = ks.CONFIG_DIR + "/config.json"
+        for name in ("intent", "allow.json", "allow-extra.conf", "token", "lock", "expected-rules"):
+            attr = {"intent": "INTENT_PATH", "allow.json": "ALLOW_PATH", "allow-extra.conf": "EXTRA_PATH",
+                    "token": "TOKEN_PATH", "lock": "LOCK_PATH", "expected-rules": "EXPECTED_PATH"}[name]
+            setattr(ks, attr, ks.STATE_DIR + "/" + name)
+        os.makedirs(t + "/libexec")
+        ks.RULES_PATH = t + "/libexec/rules.conf"
+        ks.LEGACY_PLIST = t + "/old.plist"
+        ks.LEGACY_LIBEXEC_DIR = t + "/old-libexec"
+        ks.LEGACY_STATE_DIR = t + "/old-state"
+        ks.LEGACY_CONFIG_DIR = t + "/old-config"
+        ks.LEGACY_STATUS_PATH = t + "/old.status"
+        ks.CONFIG_OWNER_UID = os.getuid()   # 临时文件属当前用户，让属主校验照常运行
+        ks.LANG = "en"
+        ks.log = lambda text: None
+
+        def ensure():
+            os.makedirs(ks.STATE_DIR, 0o700, exist_ok=True)
+        ks.ensure_state_dir = ensure
+        self.calls = []
+
+        def fake_run(cmd, check=False):
+            self.calls.append(" ".join(cmd))
+            if cmd[1:] == ["-E"]:
+                return 0, "pf enabled\nToken : 4242\n"
+            return 0, ""
+        ks.run = fake_run
+        self.problems = []
+        ks.check_rules = lambda allow: (self.problems, None)
+        # 旧布局：config、intent=on、allow.json、allow-extra.conf、token、plist、libexec、状态文件
+        for d in (ks.LEGACY_STATE_DIR, ks.LEGACY_CONFIG_DIR, ks.LEGACY_LIBEXEC_DIR):
+            os.makedirs(d)
+            os.chmod(d, 0o755)
+        self.allow = {"device": "utun1024", "ips": ["198.51.100.87"]}
+        self.write(ks.LEGACY_CONFIG_DIR + "/config.json", json.dumps({"clash_user": "u", "lang": "zh"}))
+        self.write(ks.LEGACY_STATE_DIR + "/intent", "on")
+        self.write(ks.LEGACY_STATE_DIR + "/allow.json", json.dumps(self.allow))
+        self.write(ks.LEGACY_STATE_DIR + "/allow-extra.conf", "# extra\n")
+        self.write(ks.LEGACY_STATE_DIR + "/token", "1717")
+        self.write(ks.LEGACY_LIBEXEC_DIR + "/killswitch-root", "#old\n")
+        self.write(ks.LEGACY_PLIST, "<plist/>")
+        self.write(ks.LEGACY_STATUS_PATH, "{}")
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(ks, k, v)
+        self._tmp.cleanup()
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, 0o644)
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_success_order_and_content(self):
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        for name in ("intent", "allow.json", "allow-extra.conf"):
+            self.assertTrue(os.path.exists(os.path.join(ks.STATE_DIR, name)), name)
+        self.assertEqual(json.loads(self.read(ks.ALLOW_PATH)), self.allow)
+        self.assertEqual(self.read(ks.INTENT_PATH), "on")
+        self.assertEqual(json.loads(self.read(ks.CONFIG_PATH)), {"clash_user": "u", "lang": "zh"})
+        load = next(i for i, c in enumerate(self.calls) if "-a " + ks.ANCHOR + " -f" in c)
+        enable = self.calls.index(ks.PFCTL + " -E")
+        bootout = self.calls.index(ks.LAUNCHCTL + " bootout system/" + ks.LEGACY_LABEL)
+        flush = self.calls.index(ks.PFCTL + " -a " + ks.LEGACY_ANCHOR + " -F all")
+        release = self.calls.index(ks.PFCTL + " -X 1717")
+        self.assertEqual([load, enable, bootout, flush, release], sorted([load, enable, bootout, flush, release]))
+        for path in (ks.LEGACY_PLIST, ks.LEGACY_STATUS_PATH, ks.LEGACY_STATE_DIR, ks.LEGACY_CONFIG_DIR,
+                     ks.LEGACY_LIBEXEC_DIR):
+            self.assertFalse(os.path.exists(path), path)
+        self.assertEqual(self.read(ks.TOKEN_PATH), "4242")
+
+    def test_existing_new_config_kept(self):
+        os.makedirs(ks.CONFIG_DIR, exist_ok=True)
+        self.write(ks.CONFIG_PATH, json.dumps({"clash_user": "new"}))
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        self.assertEqual(json.loads(self.read(ks.CONFIG_PATH)), {"clash_user": "new"})
+
+    def test_check_failure_rolls_back_then_retry(self):
+        self.problems = [("rules_missing", "anchor empty")]
+        with self.assertRaises(ks.KillswitchError):
+            ks.cmd_adopt_legacy()
+        # 旧版原样：文件、标签都没动
+        for path in (ks.LEGACY_PLIST, ks.LEGACY_STATUS_PATH, ks.LEGACY_STATE_DIR + "/intent",
+                     ks.LEGACY_CONFIG_DIR + "/config.json", ks.LEGACY_LIBEXEC_DIR + "/killswitch-root"):
+            self.assertTrue(os.path.exists(path), path)
+        self.assertNotIn(ks.LAUNCHCTL + " bootout system/" + ks.LEGACY_LABEL, self.calls)
+        self.assertNotIn(ks.PFCTL + " -X 1717", self.calls)
+        # 新版这边撤干净：三个状态文件、令牌、期望条数都删了，新锚点清空、新令牌释放、新标签卸掉
+        for name in ("intent", "allow.json", "allow-extra.conf", "token", "expected-rules"):
+            self.assertFalse(os.path.exists(os.path.join(ks.STATE_DIR, name)), name)
+        self.assertIn(ks.PFCTL + " -a " + ks.ANCHOR + " -F all", self.calls)
+        self.assertIn(ks.PFCTL + " -X 4242", self.calls)
+        self.assertIn(ks.LAUNCHCTL + " bootout system/" + ks.LAUNCHD_LABEL, self.calls)
+        # 再跑一次（核规则通过）：以旧版 intent=on 为准重新装上新锚点
+        self.problems, self.calls = [], []
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        self.assertTrue(any("-a " + ks.ANCHOR + " -f" in c for c in self.calls))
+        self.assertEqual(self.read(ks.INTENT_PATH), "on")
+
+    def test_intent_off_skips_rules(self):
+        self.write(ks.LEGACY_STATE_DIR + "/intent", "off")
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        self.assertFalse(any("-a " + ks.ANCHOR + " -f" in c for c in self.calls))
+        self.assertEqual(self.read(ks.INTENT_PATH), "off")
+        self.assertFalse(os.path.exists(ks.LEGACY_STATE_DIR))
+
+    def test_nothing_to_adopt(self):
+        for d in (ks.LEGACY_STATE_DIR,):
+            for n in os.listdir(d):
+                os.unlink(os.path.join(d, n))
+            os.rmdir(d)
+        os.unlink(ks.LEGACY_PLIST)
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_unsafe_legacy_intent_stops(self):
+        # 旧 intent 读不了（别人可写）：不能当成“关”去卸旧版，必须停下，旧版原样
+        os.chmod(ks.LEGACY_STATE_DIR + "/intent", 0o666)
+        with self.assertRaises(ks.KillswitchError):
+            ks.cmd_adopt_legacy()
+        self.assertTrue(os.path.exists(ks.LEGACY_PLIST))
+        self.assertNotIn(ks.LAUNCHCTL + " bootout system/" + ks.LEGACY_LABEL, self.calls)
+
+    def test_unsafe_legacy_config_stops(self):
+        os.chmod(ks.LEGACY_CONFIG_DIR + "/config.json", 0o666)
+        with self.assertRaises(ks.KillswitchError):
+            ks.cmd_adopt_legacy()
+        self.assertTrue(os.path.exists(ks.LEGACY_CONFIG_DIR + "/config.json"))
+        self.assertTrue(os.path.exists(ks.LEGACY_PLIST))
+
+    def test_residue_after_partial_step5_keeps_new_state(self):
+        # 上次接管走到第 5 步中途：旧 plist 已删、旧 intent 已删，其它旧文件还在。重跑只清残留，不拿残缺旧状态覆盖新版
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        for d in (ks.LEGACY_STATE_DIR, ks.LEGACY_CONFIG_DIR):
+            os.makedirs(d)
+        self.write(ks.LEGACY_STATE_DIR + "/allow.json", json.dumps({"device": "utun1024", "ips": []}))
+        self.write(ks.LEGACY_CONFIG_DIR + "/config.json", "{}")
+        self.calls = []
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        self.assertEqual(self.read(ks.INTENT_PATH), "on")
+        self.assertEqual(json.loads(self.read(ks.ALLOW_PATH)), self.allow)
+        self.assertFalse(any("-a " + ks.ANCHOR + " -F" in c for c in self.calls))
+        self.assertFalse(os.path.exists(ks.LEGACY_STATE_DIR))
+        self.assertFalse(os.path.exists(ks.LEGACY_CONFIG_DIR))
+
+    def test_intent_removed_last(self):
+        order = []
+        real_unlink = os.unlink
+        with mock.patch.object(ks.os, "unlink", side_effect=lambda p: (order.append(p), real_unlink(p))):
+            self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        legacy = [p for p in order if p.startswith(ks.LEGACY_STATE_DIR + "/")]
+        self.assertEqual(legacy[-1], ks.LEGACY_STATE_DIR + "/intent")
+
+    def test_unsafe_legacy_file_not_copied(self):
+        os.chmod(ks.LEGACY_STATE_DIR + "/allow-extra.conf", 0o666)   # 别人可写的旧文件不可信，不复制
+        self.assertEqual(ks.cmd_adopt_legacy(), 0)
+        self.assertFalse(os.path.exists(ks.EXTRA_PATH))
 
 
 if __name__ == "__main__":

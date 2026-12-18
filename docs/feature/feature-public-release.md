@@ -1,5 +1,7 @@
 # 公开发布到 GitHub 与 PyPI
 
+> 2026-12-17 注记（0.2.0 改名）：包改名为 agent-net-guard（源码 `src/agent_net_guard/`，包装脚本 `data/agent-shim` 装成 claude、codex 两个名字），断网开关改名为 clash-killswitch（程序 `/usr/local/libexec/clash-killswitch/`、标签 `io.github.jakoes-wu.clash-killswitch`、锚点 `com.apple/clash-killswitch`、状态 `/Library/Application Support/clash-killswitch/state/`、设置 `/Library/Application Support/clash-killswitch/config.json`）。文中旧名字是当时的记录，不再回改；改名与 codex 支持见 [改名方案](feature-agent-rename.md)。
+
 > 2026-12-17 注记：设计评审 7 轮收敛（第 1–4 轮一位评审员、第 5 轮起因新增“中英文输出”另两位评审员；累计 D1–D42）；用户已同意编码。2026-12-17 代码与文档已在工作树（孤儿分支 `public-main`）落地：代码评审 4 轮收敛（第 1 轮 1 中 13 低，第 2、3 轮各 1 中，均为隐私扫描漏扫 / 出错仍报通过，已修并补单测；第 4 轮可合并，2 条低级随后修掉）；单测 90 项、端到端 `tests/run.py --skip T7,T15` 27 项通过，隐私扫描（含 `--history public-main`）通过。本地首个提交在 public-main，尚未建远端、未推送、未发 PyPI。
 
 ## 1. 背景

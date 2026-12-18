@@ -1,13 +1,13 @@
 #!/usr/bin/python3
-"""claude-killswitch：只读查看整机断网开关（A）的状态，不调 sudo、不能开关。
+"""clash-killswitch：只读查看整机断网开关（A）的状态，不调 sudo、不能开关。
 
-前置条件：macOS 自带 /usr/bin/python3；A 已安装时状态文件 /var/run/claude-killswitch.status 由 root 守护进程写出（644）。
-开关只能由用户输入 sudo 密码执行 root 目录里的程序，所以 claude 会话能看状态、关不掉 A。
-本文件会被 claude-net-guard-setup install-shim 原样复制出去运行，只能 import 标准库，不得 import 包内模块。
+前置条件：macOS 自带 /usr/bin/python3；A 已安装时状态文件 /var/run/clash-killswitch.status 由 root 守护进程写出（644）。
+开关只能由用户输入 sudo 密码执行 root 目录里的程序，所以 AI 工具会话能看状态、关不掉 A。
+本文件会被 agent-net-guard-setup install-shim 原样复制出去运行，只能 import 标准库，不得 import 包内模块。
 方案：仓库 docs/feature/feature-killswitch.md §5.1“只读状态命令”、docs/feature/feature-public-release.md §5.1 H。
 
-用法：claude-killswitch status | list | -h
-输出语言：CLAUDE_NET_GUARD_LANG=en|zh > ~/.config/claude-net-guard/lang > 英文。
+用法：clash-killswitch status | list | -h
+输出语言：AGENT_NET_GUARD_LANG=en|zh > ~/.config/agent-net-guard/lang > 英文。
 """
 
 import json
@@ -15,17 +15,17 @@ import os
 import sys
 import time
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-STATUS_PATH = "/var/run/claude-killswitch.status"
-ROOT_CMD = "/usr/local/libexec/claude-killswitch/killswitch-root"
-LANG_ENV = "CLAUDE_NET_GUARD_LANG"
-LANG_FILE = os.path.expanduser("~/.config/claude-net-guard/lang")
+STATUS_PATH = "/var/run/clash-killswitch.status"
+ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
+LANG_ENV = "AGENT_NET_GUARD_LANG"
+LANG_FILE = os.path.expanduser("~/.config/agent-net-guard/lang")
 
 # 每条：(英文, 中文)，两句占位符一致。ks.* 是 root 程序写进状态文件的代码，与 guard.py 同名条目保持一致。
 MSGS = {
-    "usage": ("""Usage: claude-killswitch status
-       claude-killswitch list
+    "usage": ("""Usage: clash-killswitch status
+       clash-killswitch list
 
 Shows the killswitch state (read-only, no sudo): setting, self-check result, allow-list size, last self-check,
 Clash settings, addresses in Clash that are not on the allow list, and extra-list edits not yet applied.
@@ -37,9 +37,9 @@ Turn on / off / refresh the list (needs the sudo password):
   sudo {cmd} reload
   sudo {cmd} allow-extra list
 
-Output language: CLAUDE_NET_GUARD_LANG=en|zh, or claude-net-guard-setup lang zh (default English).
-""", """用法：claude-killswitch status
-      claude-killswitch list
+Output language: AGENT_NET_GUARD_LANG=en|zh, or agent-net-guard-setup lang zh (default English).
+""", """用法：clash-killswitch status
+      clash-killswitch list
 
 查看整机断网开关状态（只读，不需要 sudo）：开关设定、自检结果、放行名单条数、上次自检时间、
 Clash 设置、Clash 里不在放行名单的地址、额外名单是否改了还没生效。
@@ -51,10 +51,10 @@ list 列出放行名单的每个地址与来源（只读，不需要 sudo；名�
   sudo {cmd} reload
   sudo {cmd} allow-extra list
 
-输出语言：CLAUDE_NET_GUARD_LANG=en|zh，或 claude-net-guard-setup lang zh（默认英文）。
+输出语言：AGENT_NET_GUARD_LANG=en|zh，或 agent-net-guard-setup lang zh（默认英文）。
 """),
-    "bad_args": ("claude-killswitch: only status and list are supported, see -h",
-                 "claude-killswitch：只支持 status、list，见 -h"),
+    "bad_args": ("clash-killswitch: only status and list are supported, see -h",
+                 "clash-killswitch：只支持 status、list，见 -h"),
     "not_installed": ("The killswitch is not installed (no {path}).", "整机断网开关未安装（没有 {path}）。"),
     "unreadable": ("Cannot parse the status file: {err}", "状态文件读不懂：{err}"),
     "unknown": ("unknown", "未知"),
@@ -64,8 +64,8 @@ list 列出放行名单的每个地址与来源（只读，不需要 sudo；名�
     "intent_off": ("off", "关闭"),
     "line_intent": ("Setting: {v}", "开关设定：{v}"),
     "line_result": ("Self-check: {v}", "自检结果：{v}"),
-    "line_allow": ("Allow list: {n} entries (see claude-killswitch list); TUN device: {dev}",
-                   "放行名单：{n} 条（claude-killswitch list 查看）；TUN 网卡：{dev}"),
+    "line_allow": ("Allow list: {n} entries (see clash-killswitch list); TUN device: {dev}",
+                   "放行名单：{n} 条（clash-killswitch list 查看）；TUN 网卡：{dev}"),
     "line_checked": ("Last self-check: {v}", "上次自检：{v}"),
     "line_clash": ("Clash settings: {v}", "Clash 设置：{v}"),
     "clash.ok": ("ok", "正常"),
@@ -224,7 +224,7 @@ def cmd_list():
     if not isinstance(entries, list):
         # 旧版 root 程序不写名单；不能当成“名单为空”显示，免得误以为什么都不放行
         print(msg("list_old_root"))
-        print("  sudo /bin/cat '/Library/Application Support/claude-killswitch/allow.json'")
+        print("  sudo /bin/cat '/Library/Application Support/clash-killswitch/state/allow.json'")
         return 0
     on = st.get("intent") == "on"
     print(msg("list_intent_on") if on else msg("list_intent_off"))
@@ -252,7 +252,7 @@ def main(argv=None):
         print(msg("usage", cmd=ROOT_CMD), end="")
         return 0
     if argv == ["--version"]:
-        print("claude-killswitch " + __version__)
+        print("clash-killswitch " + __version__)
         return 0
     if argv == ["status"]:
         return cmd_status()

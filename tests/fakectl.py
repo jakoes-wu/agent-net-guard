@@ -1,13 +1,13 @@
 #!/usr/bin/python3
 """测试用的假 mihomo 控制接口：在 unix socket 上模拟 /configs、/proxies、/connections。
 
-前置条件：/usr/bin/python3（标准库即可）；只用于回归测试，配合 CLAUDE_NET_GUARD_SOCK 使用，不碰真实的 Clash。
+前置条件：/usr/bin/python3（标准库即可）；只用于回归测试，配合 AGENT_NET_GUARD_SOCK 使用，不碰真实的 Clash。
 状态文件是 JSON：{"configs": {...}, "proxies": {...}, "connections": [...]}，每次请求都重新读取，
 测试中途改文件即可模拟“运行中关闭 TUN”等场景。收到的 DELETE 请求逐行追加到 --log 文件。
 
 用法：
-  claude-net-guard-fakectl --sock /tmp/x/fake.sock --state /tmp/x/state.json --log /tmp/x/deletes.log
-  claude-net-guard-fakectl -h
+  agent-net-guard-fakectl --sock /tmp/x/fake.sock --state /tmp/x/state.json --log /tmp/x/deletes.log
+  agent-net-guard-fakectl -h
 """
 
 import argparse

@@ -1,5 +1,7 @@
 # claude 网络闸门（claude-net-guard）方案
 
+> 2026-12-17 注记（0.2.0 改名）：包改名为 agent-net-guard（源码 `src/agent_net_guard/`，包装脚本 `data/agent-shim` 装成 claude、codex 两个名字），断网开关改名为 clash-killswitch（程序 `/usr/local/libexec/clash-killswitch/`、标签 `io.github.jakoes-wu.clash-killswitch`、锚点 `com.apple/clash-killswitch`、状态 `/Library/Application Support/clash-killswitch/state/`、设置 `/Library/Application Support/clash-killswitch/config.json`）。文中旧名字是当时的记录，不再回改；改名与 codex 支持见 [改名方案](feature-agent-rename.md)。
+
 > 2026-12-17 注记（公开发布）：文中路径与部署方式是公开前的旧布局。现在源码在 `src/claude_net_guard/`（包装脚本 `data/claude`、看门狗 `guard.py`、状态命令 `killswitch_status.py`、断网开关 `data/killswitch/`），由 `claude-net-guard-setup install-shim` 复制安装；自有服务器名单从看门狗里写死改为 root 设置文件（`killswitch-root config own-server`）；Clash 用户由 `config set-clash-user` 指定。详见 [公开发布方案](feature-public-release.md)。
 
 > 2026-12-11 注记（搬迁）：本方案连同代码、回归脚本已从 `作者的共享配置目录` 迁入独立仓库 `本仓库`（历史随迁）。仓库内位置：脚本 `bin/`、回归 `tests/run.py`、方案 `docs/feature/`。部署位置不变：`包装脚本 claude` 等三个文件现为指向本仓库 `bin/` 的软链（由仓库 `install.sh` 建立），下文出现的 `<安装目录>/...` 均指部署位置；`tests/run.py`、`作者的共享配置目录/playbook/*.md` 已改为仓库内的 `tests/run.py`、`docs/feature/*.md`。

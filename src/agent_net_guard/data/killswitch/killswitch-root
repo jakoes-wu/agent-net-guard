@@ -1,25 +1,25 @@
 #!/Library/Developer/CommandLineTools/usr/bin/python3 -I
-"""claude 网络闸门 · 整机断网开关（A）的 root 侧程序。
+"""clash-killswitch · 整机断网开关（A）的 root 侧程序。
 
-方案：仓库 claude-net-guard 的 docs/feature/feature-killswitch.md §5.1 A。
+方案：仓库 agent-net-guard 的 docs/feature/feature-killswitch.md §5.1 A。
 
 职责：
-  - 用 macOS 自带 pf 在锚点 com.apple/claude-killswitch 里装一套“除回环、Clash 的 TUN 网卡外，只放行名单地址”的出站规则，
+  - 用 macOS 自带 pf 在锚点 com.apple/clash-killswitch 里装一套“除回环、Clash 的 TUN 网卡外，只放行名单地址”的出站规则，
     Clash 退出或被切成直连时任何程序都出不了公网（看门狗 B 只能事后发现，这里从源头拦）。
   - 名单 = Clash 节点地址 ∪ route-exclude-address 单主机 ∪ 额外名单启用条目 − 额外名单停用条目，只在用户经 sudo
-    执行 reload 并输入 yes 后更新；clash-verge.yaml 归普通用户可写，claude 会话能改它，所以绝不自动跟随。
-  - 哪个用户的 Clash 配置、输出语言，记在 root 所有的设置文件 /Library/Application Support/claude-net-guard/config.json，
+    执行 reload 并输入 yes 后更新；clash-verge.yaml 归普通用户可写，AI 工具会话能改它，所以绝不自动跟随。
+  - 哪个用户的 Clash 配置、输出语言，记在 root 所有的设置文件 /Library/Application Support/clash-killswitch/config.json，
     只由本程序的 config 子命令写（方案 docs/feature/feature-public-release.md §5.1 B、H）。
   - 守护进程每 10 s 调 selfcheck：规则被清掉、pf 被关掉时装回，并比对 Clash 名单是否过期（只提醒）。
 
 前置条件：
-  - 安装后位于 /usr/local/libexec/claude-killswitch/（root:wheel 755），由 install-root.sh 复制过去；
+  - 安装后位于 /usr/local/libexec/clash-killswitch/（root:wheel 755），由 install-root.sh 复制过去；
     包里的这份只是安装源，不得以 root 原地执行（安装源归普通用户可写）。
   - 以 root 运行（sudo）；解释器固定为命令行工具里的 Python（见首行），不用 /usr/bin/python3：
     它是 xcrun 垫片，会按环境变量 DEVELOPER_DIR 选解释器，-I 管不到。
   - 只用标准库。启动第一步清空环境变量，外部命令一律写绝对路径、子进程只传固定 PATH。
 
-用法：sudo /usr/local/libexec/claude-killswitch/killswitch-root -h
+用法：sudo /usr/local/libexec/clash-killswitch/killswitch-root -h
 """
 
 import errno
@@ -36,9 +36,11 @@ import sys
 import time
 
 # —— 固定路径：全部写死，不用 ~ / $HOME（sudo 可能保留调用者环境，按“会保留”设计）——
-LIBEXEC_DIR = "/usr/local/libexec/claude-killswitch"
+LIBEXEC_DIR = "/usr/local/libexec/clash-killswitch"
 RULES_PATH = LIBEXEC_DIR + "/rules.conf"
-STATE_DIR = "/Library/Application Support/claude-killswitch"   # root 700：意图、名单、令牌、锁
+# 断网开关自己的目录（root:wheel 755）：设置文件放这一层（看门狗以普通用户身份要读），状态放子目录 state/（700）。
+BASE_DIR = "/Library/Application Support/clash-killswitch"
+STATE_DIR = BASE_DIR + "/state"   # root 700：意图、名单、令牌、锁
 INTENT_PATH = STATE_DIR + "/intent"
 ALLOW_PATH = STATE_DIR + "/allow.json"
 EXTRA_PATH = STATE_DIR + "/allow-extra.conf"
@@ -48,21 +50,31 @@ EXPECTED_PATH = STATE_DIR + "/expected-rules"      # 装载时记下的期望规
 NOTE_PATH = STATE_DIR + "/selfcheck-note"          # 2b 上次记过日志的原因（每次自检是新进程，去重要落盘）
 SCAN_LAST_PATH = STATE_DIR + "/scan-last"          # 2b 上次扫描的原始结果（连续两次一致才写状态，防读到半份文件误报）
 SCAN_PID_PATH = STATE_DIR + "/scan-pid"            # 2b 读取子进程的 PID（卡住时不再新起，防累积）
-STATUS_PATH = "/var/run/claude-killswitch.status"  # root 写、644，看门狗与 claude-killswitch status 只读
-LOG_PATH = "/var/log/claude-killswitch.log"
-PLIST_PATH = "/Library/LaunchDaemons/com.claude.killswitch.plist"
-LAUNCHD_LABEL = "com.claude.killswitch"
+STATUS_PATH = "/var/run/clash-killswitch.status"  # root 写、644，看门狗与 clash-killswitch status 只读
+LOG_PATH = "/var/log/clash-killswitch.log"
+PLIST_PATH = "/Library/LaunchDaemons/io.github.jakoes-wu.clash-killswitch.plist"
+LAUNCHD_LABEL = "io.github.jakoes-wu.clash-killswitch"
 # 设置文件：哪个用户的 Clash 配置（clash_user / clash_uid / clash_yaml）、看门狗放行的自有服务器（own_servers）、
 # 输出语言（lang）。root:wheel，目录 755、文件 644：看门狗以普通用户身份能读不能写。
 # 运行时不从环境或用户数据库推断用户：用户名由敲 sudo 的人在 config set-clash-user 时当面给出，
 # uid 与家目录只在那一刻查一次、写进本文件，之后只读本文件。
-CONFIG_DIR = "/Library/Application Support/claude-net-guard"
+CONFIG_DIR = BASE_DIR   # 设置文件与状态目录同属断网开关（0.1.0 放在 claude-net-guard 目录下，见 adopt-legacy）
 CONFIG_PATH = CONFIG_DIR + "/config.json"
 CONFIG_MAX_BYTES = 64 * 1024
 CONFIG_OWNER_UID = 0   # 设置目录与文件的属主；只有单测会改成当前用户
 CLASH_YAML_REL = "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
 ID = "/usr/bin/id"
-ANCHOR = "com.apple/claude-killswitch"
+ANCHOR = "com.apple/clash-killswitch"
+# 0.1.0（包名 claude-net-guard）装下的旧版：只给 adopt-legacy 用，接过它的设置与状态后卸掉它（方案 feature-agent-rename.md §5.1 F）。
+LEGACY_PLIST = "/Library/LaunchDaemons/com.claude.killswitch.plist"
+LEGACY_LABEL = "com.claude.killswitch"
+LEGACY_ANCHOR = "com.apple/claude-killswitch"
+LEGACY_LIBEXEC_DIR = "/usr/local/libexec/claude-killswitch"
+LEGACY_STATE_DIR = "/Library/Application Support/claude-killswitch"
+LEGACY_CONFIG_DIR = "/Library/Application Support/claude-net-guard"
+LEGACY_STATUS_PATH = "/var/run/claude-killswitch.status"
+# 从旧状态目录接过的三样：开关意图、放行名单、额外名单；令牌、锁、自检记录由新守护进程自己生成。
+LEGACY_STATE_FILES = ("intent", "allow.json", "allow-extra.conf")
 SAFE_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
 PFCTL = "/sbin/pfctl"
 LAUNCHCTL = "/bin/launchctl"
@@ -89,14 +101,14 @@ SCAN_ERR_INVALID = "invalid"
 SCAN_ERR_NOT_CONFIGURED = "clash_not_configured"
 
 DEFAULT_EXTRA = (
-    "# claude-killswitch extra allow list: one \"address note\" per line; a line starting with # followed by an address\n"
+    "# clash-killswitch extra allow list: one \"address note\" per line; a line starting with # followed by an address\n"
     "# is disabled (not allowed even if it is on the Clash direct list).\n"
     "# Change it only with sudo killswitch-root allow-extra add|enable|disable, then run reload.\n"
 )
 
 # —— 输出语言（方案 §5.1 H）：屏幕输出按 config.json 的 lang（en / zh，缺省英文）；日志与状态文件一律英文或代码 ——
 MSGS = {
-    "usage": ("""Usage: sudo /usr/local/libexec/claude-killswitch/killswitch-root <command>
+    "usage": ("""Usage: sudo /usr/local/libexec/clash-killswitch/killswitch-root <command>
 
 Killswitch (A): once on, outbound traffic is allowed only on loopback, the Clash TUN device, the addresses on the
 allow list (Clash nodes, the Clash direct list, enabled extra entries), the LAN and basic network traffic. If Clash
@@ -109,21 +121,22 @@ Commands:
                                apply only after you type yes
   selfcheck                    run one self-check (the daemon runs it every 10 s; you can run it by hand)
   uninstall                    stop the daemon, turn off, delete every installed file, state and settings
+  adopt-legacy                 take over a 0.1.0 install (claude-net-guard) and remove it; run by install-root.sh
   allow-extra list             list the extra entries (enabled / disabled, note)
   allow-extra add IP NOTE      add an enabled entry (for example a VPN server address)
   allow-extra enable IP        enable an entry
   allow-extra disable IP       disable an entry
   config show                  show the settings
   config set-clash-user USER   use USER's Clash Verge Rev config (required before the first reload)
-  config own-server add IP     allow claude to connect directly to your own server IP (watchdog; the IP must also
+  config own-server add IP     allow claude / codex to connect directly to your own server IP (watchdog; the IP must also
                                be on the Clash route-exclude-address list)
   config own-server remove IP  remove such a server
   config set-lang en|zh        output language of this program and of the install hints
   -h, --help                   show this help
 
-Extra-list edits take effect only after reload. Read-only status (no sudo): claude-killswitch status
-Emergency: sudo pfctl -a com.apple/claude-killswitch -F all
-""", """用法：sudo /usr/local/libexec/claude-killswitch/killswitch-root <子命令>
+Extra-list edits take effect only after reload. Read-only status (no sudo): clash-killswitch status
+Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
+""", """用法：sudo /usr/local/libexec/clash-killswitch/killswitch-root <子命令>
 
 整机断网开关（A）：打开后，除回环与 Clash 的 TUN 网卡外，只放行名单里的地址（Clash 节点、Clash 直连名单、
 额外名单启用条目）、局域网与基础网络流量，Clash 退出或被切成直连时任何程序都出不了公网。
@@ -134,20 +147,21 @@ Emergency: sudo pfctl -a com.apple/claude-killswitch -F all
   reload                       从 Clash 配置与额外名单重算放行名单，打印差异，输入 yes 才生效
   selfcheck                    自检一次（守护进程每 10 s 调用，也可手动）
   uninstall                    停守护进程、关闭、删除全部安装文件、状态与设置
+  adopt-legacy                 接管 0.1.0 旧版（claude-net-guard）后卸掉它；由 install-root.sh 调用
   allow-extra list             列出额外名单（启用 / 停用、备注）
   allow-extra add IP 备注      新增启用条目（如 VPN 服务器地址）
   allow-extra enable IP        启用条目
   allow-extra disable IP       停用条目
   config show                  显示设置
   config set-clash-user 用户名 使用该用户的 Clash Verge Rev 配置（第一次 reload 前必须设置）
-  config own-server add IP     允许 claude 直连自己的服务器（看门狗；该地址还须在 Clash 的
+  config own-server add IP     允许 claude / codex 直连自己的服务器（看门狗；该地址还须在 Clash 的
                                route-exclude-address 里）
   config own-server remove IP  移除这台服务器
   config set-lang en|zh        本程序与安装提示的输出语言
   -h, --help                   显示本帮助
 
-额外名单改完不自动生效，要再运行 reload。状态查看（免 sudo）：claude-killswitch status
-应急：sudo pfctl -a com.apple/claude-killswitch -F all
+额外名单改完不自动生效，要再运行 reload。状态查看（免 sudo）：clash-killswitch status
+应急：sudo pfctl -a com.apple/clash-killswitch -F all
 """),
     # 报错（KillswitchError 的代码）
     "what.node": ("Clash node server", "节点 server"),
@@ -240,6 +254,15 @@ Emergency: sudo pfctl -a com.apple/claude-killswitch -F all
                     "警告：{what} 不在放行名单里，这些地址此刻已连不上；请运行 sudo {cmd} reload"),
     "on_unlisted_error": ("Clash config: {err}", "Clash 配置：{err}"),
     "off_done": ("Turned off; the network is back to normal.", "已关闭，整机网络恢复原状。"),
+    "adopt_none": ("No 0.1.0 install found; nothing to adopt.", "没有发现 0.1.0 旧版，无需接管。"),
+    "adopt_done": ("Adopted the 0.1.0 install (setting {intent}, settings file {config}) and removed it.",
+                   "已接管 0.1.0 旧版（开关 {intent}，设置文件 {config}）并卸掉旧版。"),
+    "adopt_no_list": ("the old version is on but has no allow list; the old version keeps running",
+                      "旧版开着但没有放行名单；旧版保持运行"),
+    "adopt_check": ("the new rules did not pass the check ({detail}); rolled back, the old version keeps running",
+                    "新规则没通过核对（{detail}）；已撤回，旧版保持运行"),
+    "adopt_failed": ("adopting the old version failed at step {step}: {err}",
+                     "接管旧版在第 {step} 步失败：{err}"),
     "uninstalled": ("Uninstalled: daemon, rules, state, settings and installed files were removed.",
                     "已卸载：守护进程、规则、状态、设置与安装文件均已删除。"),
     "extra_empty": ("The extra list is empty.", "额外名单为空。"),
@@ -254,7 +277,7 @@ Emergency: sudo pfctl -a com.apple/claude-killswitch -F all
     "config_own_hint": ("Running watchdogs re-read this on every check; the address must also be on the Clash "
                         "route-exclude-address list.",
                         "运行中的看门狗每轮都会重读；该地址还须在 Clash 的 route-exclude-address 里才放行。"),
-    # 状态文件里的原因代码（显示用；与 claude-killswitch status 的同名条目一致）
+    # 状态文件里的原因代码（显示用；与 clash-killswitch status 的同名条目一致）
     "ks.no_allow_list": ("no allow list", "没有放行名单"),
     "ks.pf_disabled": ("pf is disabled", "pf 未启用"),
     "ks.anchor_missing": ('the main ruleset lacks anchor "com.apple/*"', '主规则集缺 anchor "com.apple/*"'),
@@ -571,7 +594,7 @@ def compute_extra_pending(extra_entries, allow_ips):
 
 
 def allow_entries(data):
-    """把 allow.json 的内容转成 [{"ip", "source"}]，写进状态文件供免 sudo 的 claude-killswitch list 显示。
+    """把 allow.json 的内容转成 [{"ip", "source"}]，写进状态文件供免 sudo 的 clash-killswitch list 显示。
 
     形状不对（None、缺 ips、ips 不是列表）一律返回空列表：它只用于显示，不能因为它让自检写不出状态。
     """
@@ -639,8 +662,8 @@ def unlisted_from_scan(scan, allow_ips, extra_entries):
 # ———————————————————————— 文件与外部命令 ————————————————————————
 
 def log(text):
-    """追加一行到 /var/log/claude-killswitch.log（一律英文）；日志失败不影响主流程。"""
-    line = "{} [claude-killswitch] {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), text)
+    """追加一行到 /var/log/clash-killswitch.log（一律英文）；日志失败不影响主流程。"""
+    line = "{} [clash-killswitch] {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), text)
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(line)
@@ -699,7 +722,17 @@ def run(cmd, check=False):
 
 
 def ensure_state_dir():
-    """状态目录须 root 所有、700；不存在就建。属主不对拒绝继续（目录被别人抢先建过就不可信）。"""
+    """状态目录须 root 所有、700；不存在就建。属主不对拒绝继续（目录被别人抢先建过就不可信）。
+    先核父目录 BASE_DIR（root、组和其他人不可写、不是链接）：父目录可写的人能把 state/ 整个换掉。"""
+    try:
+        os.mkdir(BASE_DIR, 0o755)
+        if os.geteuid() == 0:
+            os.chown(BASE_DIR, 0, 0)
+        os.chmod(BASE_DIR, 0o755)
+    except FileExistsError:
+        pass
+    if _config_safe(BASE_DIR) != "ok" or not stat.S_ISDIR(os.lstat(BASE_DIR).st_mode):
+        raise KillswitchError("state_dir_bad", path=BASE_DIR)
     try:
         os.mkdir(STATE_DIR, 0o700)
     except FileExistsError:
@@ -724,14 +757,17 @@ def _config_safe(path):
     return "ok"
 
 
-def read_config():
-    """读设置文件，返回 (字典, 状态)：状态 ok / missing（目录或文件不存在）/ invalid（不安全或读不懂，字典为空）。"""
-    for path in (CONFIG_DIR, CONFIG_PATH):
+def read_config(config_dir=None, config_path=None):
+    """读设置文件，返回 (字典, 状态)：状态 ok / missing（目录或文件不存在）/ invalid（不安全或读不懂，字典为空）。
+    缺省读本版设置文件；adopt-legacy 传旧版路径，用同一套属主、大小、JSON 校验读 0.1.0 的设置。"""
+    config_dir = config_dir or CONFIG_DIR
+    config_path = config_path or CONFIG_PATH
+    for path in (config_dir, config_path):
         state = _config_safe(path)
         if state != "ok":
             return {}, ("missing" if state == "missing" else "invalid")
     try:
-        with open(CONFIG_PATH, "rb") as fh:
+        with open(config_path, "rb") as fh:
             raw = fh.read(CONFIG_MAX_BYTES + 1)
         if len(raw) > CONFIG_MAX_BYTES:
             return {}, "invalid"
@@ -790,8 +826,9 @@ def _update_config(change):
 class Lock:
     """子命令互斥锁（flock 按“打开的文件”计，同一进程再开一次也互斥，所以只在命令入口取一次）。"""
 
-    def __init__(self, wait_s):
-        self.fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    def __init__(self, wait_s, path=None):
+        # path 缺省为本版锁；adopt-legacy 另用它取 0.1.0 的锁（与旧版同为 flock，互斥兼容）。
+        self.fd = os.open(path or LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         deadline = time.monotonic() + wait_s
         while True:
             try:
@@ -1031,7 +1068,7 @@ def probe_once():
         return "probe_unreadable"
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.sendto(b"claude-killswitch-probe", (PROBE_IP, PROBE_PORT))
+        s.sendto(b"clash-killswitch-probe", (PROBE_IP, PROBE_PORT))
     except OSError as exc:
         if exc.errno in (errno.ENETUNREACH,):
             return "skipped"
@@ -1396,6 +1433,141 @@ def cmd_uninstall():
     return 0
 
 
+def legacy_present():
+    return os.path.lexists(LEGACY_PLIST) or os.path.isdir(LEGACY_STATE_DIR)
+
+
+def _read_root_file(path):
+    """读 root 所有、不是链接、组和其他人不可写的普通文件；不合格或不存在返回 None（大小同设置文件上限）。"""
+    if _config_safe(path) != "ok" or not stat.S_ISREG(os.lstat(path).st_mode):
+        return None
+    with open(path, "rb") as fh:
+        raw = fh.read(CONFIG_MAX_BYTES + 1)
+    return None if len(raw) > CONFIG_MAX_BYTES else raw.decode("utf-8", "replace")
+
+
+def _remove_tree_files(d, last=()):
+    """删目录里的文件再删目录（旧版目录只有一层文件）；不存在就跳过。
+    last 里的文件名放到最后删：旧状态目录的 intent 必须最后删，中途出错时留下的残留仍能看出旧版是开是关。"""
+    if not os.path.isdir(d) or os.path.islink(d):
+        return
+    names = sorted(os.listdir(d), key=lambda n: n in last)
+    for name in names:
+        os.unlink(os.path.join(d, name))
+    os.rmdir(d)
+
+
+def cmd_adopt_legacy():
+    """接管 0.1.0 旧装（只由 install-root.sh 在新版装好、加载后调用）。
+    顺序是安全关键：先以旧版为准复制设置与状态，意图为 on 时用新锚点装好规则并核过，最后才卸旧版。
+    两组锚点名单相同且都带 quick，同时生效只是叠加同一套限制；任何时刻至少一组在拦。
+    第 4 步失败时撤掉新版这边的一切（新锚点、新令牌、复制来的状态、新标签），旧版原样继续拦；
+    之后重跑安装，第 3 步会再次以旧版为准复制，不会出现“新为 off、旧已卸”两边都不拦的情况。"""
+    if not legacy_present():
+        print(msg("adopt_none"))
+        return 0
+    ensure_state_dir()
+    lock = acquire_user_lock()
+    legacy_lock = None
+    step = 1
+    try:
+        if os.path.isdir(LEGACY_STATE_DIR):
+            # 取旧锁：旧守护进程的自检拿不到锁会跳过本轮，旧版用户命令会等待，复制期间旧状态不会被改写。
+            try:
+                legacy_lock = Lock(LOCK_WAIT_S, LEGACY_STATE_DIR + "/lock")
+            except BlockingIOError:
+                raise KillswitchError("lock_busy", secs=int(LOCK_WAIT_S))
+        # 旧 plist 还在 = 旧版守护进程还装着，它的状态就是权威；旧 plist 已不在 = 上次接管已走到第 5 步
+        # （删 plist 在删旧状态之前），这次只清残留，绝不再拿残缺的旧状态覆盖新版（否则可能把“开”读成“关”）。
+        legacy_live = os.path.lexists(LEGACY_PLIST)
+        step = 2
+        config = "kept"
+        if legacy_live and _config_safe(CONFIG_PATH) == "missing":
+            data, state = read_config(LEGACY_CONFIG_DIR, LEGACY_CONFIG_DIR + "/config.json")
+            if state == "ok":
+                _update_config(lambda cfg: cfg.update(data))
+                config = "copied"
+            elif state == "missing":
+                config = "none"
+            else:
+                # 旧设置不安全或读不懂：继续接管会在第 5 步删掉它，Clash 用户、自有服务器就丢了。停下让用户先处理。
+                raise KillswitchError("adopt_failed", step=step,
+                                      err="legacy settings file is unsafe or unreadable: " + LEGACY_CONFIG_DIR)
+        step = 3
+        copied = []
+        legacy_intent = os.path.join(LEGACY_STATE_DIR, LEGACY_STATE_FILES[0])
+        if legacy_live and os.path.lexists(legacy_intent) and _read_root_file(legacy_intent) is None:
+            # 旧版自己读 intent 不做属主校验，它可能正开着；这里读不了就不能当成“关”去卸它。
+            raise KillswitchError("adopt_failed", step=step, err="legacy intent file is unsafe: " + legacy_intent)
+        for name in (LEGACY_STATE_FILES if legacy_live else ()):
+            text = _read_root_file(os.path.join(LEGACY_STATE_DIR, name))
+            dest = os.path.join(STATE_DIR, name)
+            if text is None:
+                if os.path.lexists(dest):
+                    os.unlink(dest)
+            else:
+                atomic_write(dest, text, 0o600)
+                copied.append(dest)
+        intent = read_intent()
+        step = 4
+        if legacy_live and intent == "on":
+            try:
+                allow = load_allow()
+                if allow is None:
+                    raise KillswitchError("adopt_no_list")
+                _load_rules(allow)
+                _enable_pf()
+                problems, _ = check_rules(allow)
+                if problems:
+                    raise KillswitchError("adopt_check", detail=problems_fields(problems)[0])
+            except Exception:
+                _adopt_rollback(copied)
+                raise
+        step = 5
+        run([LAUNCHCTL, "bootout", "system/" + LEGACY_LABEL])
+        rc, out = run([PFCTL, "-a", LEGACY_ANCHOR, "-F", "all"])
+        if rc != 0:
+            log("adopt-legacy: flushing the legacy anchor failed rc={}: {}".format(rc, out.strip()[:200]))
+        token = (read_text(os.path.join(LEGACY_STATE_DIR, "token"), "") or "").strip()
+        if token.isdigit():
+            run([PFCTL, "-X", token])
+        # 旧锁一直持到旧文件删完（被 flock 的文件照样能删）：免得排队等锁的旧版命令在删到一半的目录里重新装规则。
+        for path in (LEGACY_PLIST, LEGACY_STATUS_PATH):
+            if os.path.lexists(path):
+                os.unlink(path)
+        for d in (LEGACY_CONFIG_DIR, LEGACY_LIBEXEC_DIR):
+            _remove_tree_files(d)
+        _remove_tree_files(LEGACY_STATE_DIR, last=(LEGACY_STATE_FILES[0],))
+        log("adopted legacy 0.1.0 install intent={} config={}".format(intent, config))
+        print(msg("adopt_done", intent=intent, config=config))
+        return 0
+    except KillswitchError as exc:
+        log("adopt-legacy failed step={} reason={}".format(step, exc))
+        raise
+    except Exception as exc:
+        log("adopt-legacy failed step={} reason={}: {}".format(step, type(exc).__name__, exc))
+        raise KillswitchError("adopt_failed", step=step, err="{}: {}".format(type(exc).__name__, exc))
+    finally:
+        if legacy_lock is not None:
+            legacy_lock.release()
+        lock.release()
+
+
+def _adopt_rollback(copied):
+    """第 4 步失败：撤掉新版这边装上的东西，只留旧版在拦（旧文件、旧标签一概不动）。"""
+    run([PFCTL, "-a", ANCHOR, "-F", "all"])
+    token = (read_text(TOKEN_PATH, "") or "").strip()
+    if token.isdigit():
+        run([PFCTL, "-X", token])
+    for path in copied + [TOKEN_PATH, EXPECTED_PATH]:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    run([LAUNCHCTL, "bootout", "system/" + LAUNCHD_LABEL])
+    log("adopt-legacy rolled back: the legacy install keeps running")
+
+
 def cmd_allow_extra(args):
     if not args or args[0] not in ("list", "add", "enable", "disable"):
         raise KillswitchError("allow_extra_sub")
@@ -1523,7 +1695,7 @@ def main(argv):
         print(msg("must_root"), file=sys.stderr)
         return 1
     handlers = {"on": cmd_on, "off": cmd_off, "reload": cmd_reload, "selfcheck": cmd_selfcheck,
-                "uninstall": cmd_uninstall}
+                "uninstall": cmd_uninstall, "adopt-legacy": cmd_adopt_legacy}
     try:
         if cmd == "allow-extra":
             return cmd_allow_extra(argv[1:])

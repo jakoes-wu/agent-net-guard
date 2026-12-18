@@ -1,5 +1,7 @@
 # 整机断网开关：免 sudo 查看放行名单
 
+> 2026-12-17 注记（0.2.0 改名）：包改名为 agent-net-guard（源码 `src/agent_net_guard/`，包装脚本 `data/agent-shim` 装成 claude、codex 两个名字），断网开关改名为 clash-killswitch（程序 `/usr/local/libexec/clash-killswitch/`、标签 `io.github.jakoes-wu.clash-killswitch`、锚点 `com.apple/clash-killswitch`、状态 `/Library/Application Support/clash-killswitch/state/`、设置 `/Library/Application Support/clash-killswitch/config.json`）。文中旧名字是当时的记录，不再回改；改名与 codex 支持见 [改名方案](feature-agent-rename.md)。
+
 > 2026-12-17 注记（公开发布）：文中路径与部署方式是公开前的旧布局。现在源码在 `src/claude_net_guard/`（包装脚本 `data/claude`、看门狗 `guard.py`、状态命令 `killswitch_status.py`、断网开关 `data/killswitch/`），由 `claude-net-guard-setup install-shim` 复制安装；自有服务器名单从看门狗里写死改为 root 设置文件（`killswitch-root config own-server`）；Clash 用户由 `config set-clash-user` 指定。详见 [公开发布方案](feature-public-release.md)。
 
 > 2026-12-13 注记：用户同意本做法（“照这个做法做”）；代码已落地（`killswitch/killswitch-root` 的 `allow_entries`、`allow_entries_safe`、`write_status` 的 `allow` 字段；`bin/claude-killswitch` 的 `cmd_list`），单测 47 项通过；代码评审 1 轮可合并（5 条低级已修）；`tests/run.py` 24/25，T15b 失败为 multi-claude 启动前查出口国家偶发 TLS 断开（10 次 4 次，与本改动无关）；L4 待用户重装后实测。

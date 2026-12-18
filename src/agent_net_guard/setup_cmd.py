@@ -1,12 +1,12 @@
-"""claude-net-guard-setup：把看门狗装成独立脚本、导出断网开关的 root 文件、设置输出语言。
+"""agent-net-guard-setup：把看门狗装成独立脚本、导出断网开关的 root 文件、设置输出语言。
 
 前置条件：macOS；由 pipx / pip 安装后的入口调用（普通用户，不需要 sudo）。
 职责边界（方案 docs/feature/feature-public-release.md §5.1 C、D、H）：
-  - install-shim：把包里的 data/claude、guard.py、killswitch_status.py 原样复制到 DIR，分别命名为 claude、
-    claude-net-guard、claude-killswitch（755）。复制而不是链接：DIR 里的副本由系统自带的 /usr/bin/python3 直接运行，
+  - install-shim：把包里的 data/agent-shim 复制成 claude、codex（--programs 可选其一），guard.py、killswitch_status.py
+    分别复制成 agent-net-guard、clash-killswitch（755）。复制而不是链接：DIR 里的副本由系统自带的 /usr/bin/python3 直接运行，
     pipx 所用的 Python 被升级或清理时闸门不受影响。本命令自己不会被复制进 DIR，所以不会被 DIR 里的副本遮住。
   - killswitch-files：把三个 root 文件复制到 --out 目录，打印 sha256 与后续 sudo 步骤；本命令不调 sudo。
-  - lang：显示或设置用户侧输出语言（~/.config/claude-net-guard/lang）。root 程序的语言另用
+  - lang：显示或设置用户侧输出语言（~/.config/agent-net-guard/lang）。root 程序的语言另用
     sudo killswitch-root config set-lang 设置。
 不改用户的 shell 启动文件，不碰断网开关的任何已装文件。
 """
@@ -22,38 +22,49 @@ import time
 from . import __version__
 
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SHIM_DIR = os.path.expanduser("~/.local/share/claude-net-guard/bin")
-LANG_ENV = "CLAUDE_NET_GUARD_LANG"
-LANG_FILE = os.path.expanduser("~/.config/claude-net-guard/lang")
-ROOT_CMD = "/usr/local/libexec/claude-killswitch/killswitch-root"
-STAGING = "/usr/local/libexec/claude-killswitch.staging"
+DEFAULT_SHIM_DIR = os.path.expanduser("~/.local/share/agent-net-guard/bin")
+LANG_ENV = "AGENT_NET_GUARD_LANG"
+LANG_FILE = os.path.expanduser("~/.config/agent-net-guard/lang")
+ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
+STAGING = "/usr/local/libexec/clash-killswitch.staging"
 
 # DIR 里的文件名 → 包内来源（相对 PKG_DIR）。来源取包目录，不经 PATH 查找。
+# 包装脚本是同一份文件，按装成的名字（claude / codex）区分守护对象（方案 feature-agent-rename.md §5.1 B、D）。
+WRAPPER_SRC = "data/agent-shim"
+PROGRAMS = ("claude", "codex")
 SHIM_FILES = (
-    ("claude", "data/claude"),
-    ("claude-net-guard", "guard.py"),
-    ("claude-killswitch", "killswitch_status.py"),
+    ("agent-net-guard", "guard.py"),
+    ("clash-killswitch", "killswitch_status.py"),
 )
-KILLSWITCH_FILES = ("killswitch-root", "install-root.sh", "com.claude.killswitch.plist")
+# 0.1.0（claude-net-guard）的缺省包装目录：仍在 PATH 里时，旧包装脚本会排在前面接管 claude，codex 不受管。
+LEGACY_SHIM_DIR = os.path.expanduser("~/.local/share/claude-net-guard/bin")
+KILLSWITCH_FILES = ("killswitch-root", "install-root.sh", "io.github.jakoes-wu.clash-killswitch.plist")
 
 MSGS = {
-    "desc": ("Set up claude-net-guard: install the claude wrapper, export the killswitch files, choose the language.",
-             "claude-net-guard 安装工具：装 claude 包装脚本、导出断网开关文件、选择输出语言。"),
+    "desc": ("Set up agent-net-guard: install the claude / codex wrappers, export the killswitch files, choose the "
+             "language.",
+             "agent-net-guard 安装工具：装 claude / codex 包装脚本、导出断网开关文件、选择输出语言。"),
     "epilog": ("Examples:\n"
-               "  claude-net-guard-setup install-shim                 # into ~/.local/share/claude-net-guard/bin\n"
-               "  claude-net-guard-setup install-shim --dir ~/bin\n"
-               "  claude-net-guard-setup install-shim --check         # are the installed copies up to date?\n"
-               "  claude-net-guard-setup killswitch-files --out ~/ks  # then follow the printed sudo steps\n"
-               "  claude-net-guard-setup lang zh                      # Chinese output; lang en for English\n"
-               "  claude-net-guard-setup lang                         # show the current language",
+               "  agent-net-guard-setup install-shim                 # into ~/.local/share/agent-net-guard/bin\n"
+               "  agent-net-guard-setup install-shim --dir ~/bin\n"
+               "  agent-net-guard-setup install-shim --programs claude  # only the claude wrapper\n"
+               "  agent-net-guard-setup install-shim --check         # are the installed copies up to date?\n"
+               "  agent-net-guard-setup killswitch-files --out ~/ks  # then follow the printed sudo steps\n"
+               "  agent-net-guard-setup lang zh                      # Chinese output; lang en for English\n"
+               "  agent-net-guard-setup lang                         # show the current language",
                "示例：\n"
-               "  claude-net-guard-setup install-shim                 # 装到 ~/.local/share/claude-net-guard/bin\n"
-               "  claude-net-guard-setup install-shim --dir ~/bin\n"
-               "  claude-net-guard-setup install-shim --check         # 核对已装副本是否最新\n"
-               "  claude-net-guard-setup killswitch-files --out ~/ks  # 然后照打印的 sudo 步骤安装\n"
-               "  claude-net-guard-setup lang zh                      # 中文输出；lang en 改回英文\n"
-               "  claude-net-guard-setup lang                         # 显示当前语言"),
-    "help_shim": ("copy the claude wrapper and the two guard scripts into DIR", "把 claude 包装脚本和两个闸门脚本复制到 DIR"),
+               "  agent-net-guard-setup install-shim                 # 装到 ~/.local/share/agent-net-guard/bin\n"
+               "  agent-net-guard-setup install-shim --dir ~/bin\n"
+               "  agent-net-guard-setup install-shim --programs claude  # 只装 claude 包装\n"
+               "  agent-net-guard-setup install-shim --check         # 核对已装副本是否最新\n"
+               "  agent-net-guard-setup killswitch-files --out ~/ks  # 然后照打印的 sudo 步骤安装\n"
+               "  agent-net-guard-setup lang zh                      # 中文输出；lang en 改回英文\n"
+               "  agent-net-guard-setup lang                         # 显示当前语言"),
+    "help_shim": ("copy the claude / codex wrappers and the two guard scripts into DIR",
+                  "把 claude / codex 包装脚本和两个闸门脚本复制到 DIR"),
+    "help_programs": ("comma-separated programs to wrap (default claude,codex)",
+                      "要包装的程序，逗号分隔（默认 claude,codex）"),
+    "bad_programs": ("--programs only accepts claude and codex: {v}", "--programs 只接受 claude、codex：{v}"),
     "help_dir": ("target directory (default {d})", "目标目录（默认 {d}）"),
     "help_check": ("only compare DIR with the package (sha256); exit 1 if they differ",
                    "只按 sha256 比对 DIR 与包里的文件，不一致退出 1"),
@@ -63,17 +74,20 @@ MSGS = {
     "help_lang": ("show or set the output language (en / zh)", "显示或设置输出语言（en / zh）"),
     "backup": ("backed up {path} -> {bak}", "已备份 {path} -> {bak}"),
     "installed": ("installed {path}", "已安装 {path}"),
-    "path_hint": ("Put {d} first on PATH, before the directory of the real claude, for example in ~/.zshrc:\n"
-                  "  export PATH=\"{d}:$PATH\"\nThen open a new terminal and run: claude-net-guard-setup install-shim --check",
-                  "请把 {d} 放到 PATH 最前、排在真正 claude 所在目录之前，例如在 ~/.zshrc 里加：\n"
-                  "  export PATH=\"{d}:$PATH\"\n然后新开终端，运行 claude-net-guard-setup install-shim --check 核对"),
+    "path_hint": ("Put {d} first on PATH, before the directories of the real claude / codex, for example in ~/.zshrc:\n"
+                  "  export PATH=\"{d}:$PATH\"\nThen open a new terminal and run: agent-net-guard-setup install-shim --check",
+                  "请把 {d} 放到 PATH 最前、排在真正 claude / codex 所在目录之前，例如在 ~/.zshrc 里加：\n"
+                  "  export PATH=\"{d}:$PATH\"\n然后新开终端，运行 agent-net-guard-setup install-shim --check 核对"),
     "check_ok": ("{path}: up to date", "{path}：已是最新"),
     "check_missing": ("{path}: missing", "{path}：不存在"),
     "check_diff": ("{path}: differs from the package", "{path}：与包里的不一致"),
-    "check_fail": ("After installing or upgrading, run claude-net-guard-setup install-shim again.",
-                   "安装或升级后请重跑 claude-net-guard-setup install-shim。"),
-    "check_path": ("Note: the first claude on PATH is {found}, not {want}; claude would start without the guard.",
-                   "注意：PATH 里第一个 claude 是 {found}，不是 {want}；这样启动 claude 不经过闸门。"),
+    "check_fail": ("After installing or upgrading, run agent-net-guard-setup install-shim again.",
+                   "安装或升级后请重跑 agent-net-guard-setup install-shim。"),
+    "check_path": ("Note: the first {prog} on PATH is {found}, not {want}; {prog} would start without the guard.",
+                   "注意：PATH 里第一个 {prog} 是 {found}，不是 {want}；这样启动 {prog} 不经过闸门。"),
+    "check_legacy": ("The 0.1.0 wrapper directory {d} is still on PATH; remove it from your shell startup file and "
+                     "delete the directory.",
+                     "0.1.0 的包装目录 {d} 仍在 PATH 里，请从 shell 启动文件里删掉它，并删除该目录。"),
     "ks_out": ("Exported to {d}:", "已导出到 {d}："),
     "ks_steps": ("Install (or upgrade) the killswitch in a clean shell. Enter the commands step by step, not all at once:\n"
                  "  /bin/zsh -f\n"
@@ -82,7 +96,7 @@ MSGS = {
                  "  STG={stg}\n"
                  "  /usr/bin/sudo /bin/rm -rf $STG\n"
                  "  /usr/bin/sudo /bin/mkdir -m 755 $STG\n"
-                 "  for f in install-root.sh killswitch-root com.claude.killswitch.plist; do\n"
+                 "  for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.plist; do\n"
                  "    /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null\n"
                  "  done\n"
                  "  /usr/bin/sudo /bin/chmod -N $STG/*\n"
@@ -98,7 +112,7 @@ MSGS = {
                  "  STG={stg}\n"
                  "  /usr/bin/sudo /bin/rm -rf $STG\n"
                  "  /usr/bin/sudo /bin/mkdir -m 755 $STG\n"
-                 "  for f in install-root.sh killswitch-root com.claude.killswitch.plist; do\n"
+                 "  for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.plist; do\n"
                  "    /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null\n"
                  "  done\n"
                  "  /usr/bin/sudo /bin/chmod -N $STG/*\n"
@@ -111,11 +125,11 @@ MSGS = {
     "lang_src_env": ("environment variable {var}", "环境变量 {var}"),
     "lang_src_file": ("file {path}", "文件 {path}"),
     "lang_src_default": ("default", "默认"),
-    "lang_set": ("Language set to {lang} ({path}). Running watchdogs keep their language until the next claude session.",
-                 "语言已设为 {lang}（{path}）。运行中的看门狗要到下一个 claude 会话才换语言。"),
+    "lang_set": ("Language set to {lang} ({path}). Running watchdogs keep their language until the next claude / codex session.",
+                 "语言已设为 {lang}（{path}）。运行中的看门狗要到下一个 claude / codex 会话才换语言。"),
     "lang_env_wins": ("Note: {var}={value} is set in this shell and takes precedence.",
                       "注意：当前终端设了 {var}={value}，它优先于文件。"),
-    "error": ("claude-net-guard-setup: {err}", "claude-net-guard-setup：{err}"),
+    "error": ("agent-net-guard-setup: {err}", "agent-net-guard-setup：{err}"),
 }
 
 
@@ -188,22 +202,35 @@ def _install_file(src, dest, mode):
     return bak
 
 
-def _first_claude_on_path():
-    """PATH 里第一个可执行的 claude（不解析链接）；找不到返回 None。"""
+def _first_on_path(name):
+    """PATH 里第一个可执行的 name（不解析链接）；找不到返回 None。"""
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if not d:
             continue
-        cand = os.path.join(d, "claude")
+        cand = os.path.join(d, name)
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return None
 
 
+def _parse_programs(value):
+    progs = [p.strip() for p in (value or "").split(",") if p.strip()]
+    if not progs or any(p not in PROGRAMS for p in progs):
+        raise ValueError(value)
+    return list(dict.fromkeys(progs))
+
+
 def cmd_install_shim(args):
     target = os.path.abspath(os.path.expanduser(args.dir))
+    try:
+        progs = _parse_programs(args.programs)
+    except ValueError:
+        print(msg("bad_programs", v=args.programs), file=sys.stderr)
+        return 2
+    files = [(p, WRAPPER_SRC) for p in progs] + list(SHIM_FILES)
     if args.check:
         bad = False
-        for name, rel in SHIM_FILES:
+        for name, rel in files:
             dest = os.path.join(target, name)
             if not os.path.isfile(dest):
                 print(msg("check_missing", path=dest))
@@ -213,17 +240,22 @@ def cmd_install_shim(args):
                 bad = True
             else:
                 print(msg("check_ok", path=dest))
-        found = _first_claude_on_path()
-        want = os.path.join(target, "claude")
-        if found is None or os.path.realpath(os.path.dirname(found)) != os.path.realpath(target):
-            print(msg("check_path", found=found or "-", want=want))
+        for prog in progs:
+            found = _first_on_path(prog)
+            want = os.path.join(target, prog)
+            if found is None or os.path.realpath(os.path.dirname(found)) != os.path.realpath(target):
+                print(msg("check_path", prog=prog, found=found or "-", want=want))
+                bad = True
+        path_dirs = [os.path.realpath(d) for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+        if os.path.realpath(LEGACY_SHIM_DIR) in path_dirs and os.path.realpath(LEGACY_SHIM_DIR) != os.path.realpath(target):
+            print(msg("check_legacy", d=LEGACY_SHIM_DIR))
             bad = True
         if bad:
             print(msg("check_fail"))
             return 1
         return 0
     os.makedirs(target, exist_ok=True)
-    for name, rel in SHIM_FILES:
+    for name, rel in files:
         dest = os.path.join(target, name)
         bak = _install_file(os.path.join(PKG_DIR, rel), dest, 0o755)
         if bak:
@@ -270,13 +302,14 @@ def cmd_lang(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="claude-net-guard-setup", description=msg("desc"), epilog=msg("epilog"),
+    parser = argparse.ArgumentParser(prog="agent-net-guard-setup", description=msg("desc"), epilog=msg("epilog"),
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("install-shim", help=msg("help_shim"))
     p.add_argument("--dir", default=DEFAULT_SHIM_DIR, help=msg("help_dir", d=DEFAULT_SHIM_DIR))
     p.add_argument("--check", action="store_true", help=msg("help_check"))
+    p.add_argument("--programs", default=",".join(PROGRAMS), help=msg("help_programs"))
     p = sub.add_parser("killswitch-files", help=msg("help_ks"))
     p.add_argument("--out", required=True, help=msg("help_out"))
     p = sub.add_parser("lang", help=msg("help_lang"))

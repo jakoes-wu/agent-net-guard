@@ -8,9 +8,9 @@
   - 从仓库任意目录运行均可：用本仓库 src/ 下的包和 tests/fakectl.py 假控制接口，输出默认写到仓库的 docs/assets/。
 
 做法（方案 docs/feature/feature-public-release.md §10 Q2：演示用打桩的真实命令输出）：
-  在临时目录里建 HOME 和假 claude，真实运行 claude-net-guard-setup install-shim 与复制出去的包装脚本 claude；
-  Clash 控制接口由 tests/fakectl.py 假扮（TUN 关闭）；claude-killswitch status 在进程内运行，只把状态文件路径
-  换成临时目录里的示例文件（真实路径是 root 写的 /var/run/claude-killswitch.status）。
+  在临时目录里建 HOME 和假 claude、codex，真实运行 agent-net-guard-setup install-shim 与复制出去的包装脚本 claude、codex；
+  Clash 控制接口由 tests/fakectl.py 假扮（TUN 关闭）；clash-killswitch status 在进程内运行，只把状态文件路径
+  换成临时目录里的示例文件（真实路径是 root 写的 /var/run/clash-killswitch.status）。
   输出里只把临时 HOME 的路径换成虚构的 /Users/you（不用 ~：双引号里的 ~ 不展开，照抄会错），
   status 末行三条命令提示按原输出里的四个空格拆成三行，其余原样保留。不碰真实的 Clash、断网开关与 ~/.config。
 """
@@ -60,9 +60,12 @@ def capture_session():
         with open(os.path.join(fakebin, "claude"), "w") as fh:
             fh.write("#!/bin/sh\necho 'claude would start here'\n")
         os.chmod(os.path.join(fakebin, "claude"), 0o755)
-        shim = os.path.join(home, ".local", "share", "claude-net-guard", "bin")
+        with open(os.path.join(fakebin, "codex"), "w") as fh:
+            fh.write("#!/bin/sh\necho 'codex would start here'\n")
+        os.chmod(os.path.join(fakebin, "codex"), 0o755)
+        shim = os.path.join(home, ".local", "share", "agent-net-guard", "bin")
         env = {"HOME": home, "PATH": os.pathsep.join([shim, fakebin, "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
-               "PYTHONPATH": os.path.join(ROOT, "src"), "LC_ALL": "en_US.UTF-8", "CLAUDE_NET_GUARD_LANG": "en"}
+               "PYTHONPATH": os.path.join(ROOT, "src"), "LC_ALL": "en_US.UTF-8", "AGENT_NET_GUARD_LANG": "en"}
 
         def clean(text):
             return text.rstrip("\n").replace(home, "/Users/you").splitlines()
@@ -72,9 +75,9 @@ def capture_session():
                                   universal_newlines=True, stdin=subprocess.DEVNULL)
             return [(color, line) for line in clean(proc.stdout)]
 
-        session = [("# pipx install claude-net-guard", [])]
-        session.append(("claude-net-guard-setup install-shim",
-                        run([sys.executable, "-m", "claude_net_guard.setup_cmd", "install-shim"])))
+        session = [("# pipx install agent-net-guard", [])]
+        session.append(("agent-net-guard-setup install-shim",
+                        run([sys.executable, "-m", "agent_net_guard.setup_cmd", "install-shim"])))
 
         # 假 Clash 控制接口：TUN 被误关
         sock, state = os.path.join(tmp, "ctl.sock"), os.path.join(tmp, "state.json")
@@ -88,17 +91,18 @@ def capture_session():
             if os.path.exists(sock):
                 break
             time.sleep(0.05)
-        env["CLAUDE_NET_GUARD_SOCK"] = sock
+        env["AGENT_NET_GUARD_SOCK"] = sock
         session.append(("# Clash TUN was switched off by mistake", []))
         session.append(("claude", run(["claude"], ERROR)))
+        session.append(("codex", run(["codex"], ERROR)))
 
-        # claude-killswitch status：在进程内运行，状态文件换成示例
+        # clash-killswitch status：在进程内运行，状态文件换成示例
         status = os.path.join(tmp, "killswitch.status")
         with open(status, "w") as fh:
             json.dump({"intent": "on", "result": "ok", "reason": "", "allow_count": 5, "device": "utun1024",
                        "clash_config": "ok", "checked_at": int(time.time()) - 4}, fh)
         sys.path.insert(0, os.path.join(ROOT, "src"))
-        from claude_net_guard import killswitch_status
+        from agent_net_guard import killswitch_status
         killswitch_status.STATUS_PATH = status
         killswitch_status.LANG = "en"
         out = io.StringIO()
@@ -109,7 +113,7 @@ def capture_session():
         lines = [("Last self-check: 2026-12-17 09:30:04 (4 s ago)" if line.startswith("Last self-check:") else line)
                  for line in lines]
         session.append(("# optional: the killswitch blocks every app if Clash goes away", []))
-        session.append(("claude-killswitch status", [(FG, line) for line in lines]))
+        session.append(("clash-killswitch status", [(FG, line) for line in lines]))
         return session
     finally:
         if ctl is not None:
@@ -196,24 +200,24 @@ def make_social(out_path, mono, title_font, tagline_font):
 
     image = Image.new("RGB", (1280, 640), BG)
     draw = ImageDraw.Draw(image)
-    draw.text((80, 70), "claude-net-guard", font=title_font, fill=FG)
-    draw.text((82, 155), "Claude Code reaches the internet only through Clash (macOS)", font=tagline_font,
+    draw.text((80, 70), "agent-net-guard", font=title_font, fill=FG)
+    draw.text((82, 155), "Claude Code and Codex reach the internet only through Clash (macOS)", font=tagline_font,
               fill=COMMENT)
     box = [80, 260, 1200, 440]
     draw.rounded_rectangle(box, radius=14, fill=(24, 24, 37), outline=TITLE_BAR, width=2)
     y = box[1] + 32
     draw.text((box[0] + 32, y), "$", font=mono, fill=PROMPT)
     draw.text((box[0] + 58, y), "claude", font=mono, fill=FG)
-    for text in ("[claude-net-guard] network is not compliant, claude was not started:", "  - Clash TUN is off"):
+    for text in ("[agent-net-guard] network is not compliant, claude was not started:", "  - Clash TUN is off"):
         y += 44
         draw.text((box[0] + 32, y), text, font=mono, fill=ERROR)
-    draw.text((82, 500), "github.com/jakoes-wu/claude-net-guard", font=tagline_font, fill=PROMPT)
+    draw.text((82, 500), "github.com/jakoes-wu/agent-net-guard", font=tagline_font, fill=PROMPT)
     image.save(out_path, optimize=True)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate docs/assets/demo.gif and docs/assets/social-preview.png from real claude-net-guard "
+        description="Generate docs/assets/demo.gif and docs/assets/social-preview.png from real agent-net-guard "
                     "commands run against a fake Clash controller in a temporary HOME (macOS, needs Pillow).",
         epilog=EXAMPLES, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default=os.path.join(ROOT, "docs", "assets"),

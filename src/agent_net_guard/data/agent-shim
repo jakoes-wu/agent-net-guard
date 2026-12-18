@@ -1,0 +1,144 @@
+#!/bin/sh
+# AI 工具网络闸门包装脚本：同一份脚本装成 claude、codex 两个名字，在 PATH 里排在真正的程序前面；
+# claude / codex 以及 multi-claude、multi-codex 的各个启动命令（末行按名字 exec）都会经过这里。
+#
+# 前置条件：
+#   - 由 agent-net-guard-setup install-shim 复制到 DIR（默认 ~/.local/share/agent-net-guard/bin），文件名只能是
+#     claude 或 codex；用户已把 DIR 放到 PATH 最前、位于真正程序所在目录（如 ~/.local/bin）之前；
+#   - 同目录有 agent-net-guard，系统有 /usr/bin/python3；
+#   - PATH 里本目录之后还能找到真正的同名程序。
+# 流程：启动前检查（不合规返回 75）→ 后台起看门狗 → 前台运行真正的程序 → 透传其退出码。
+# 方案：仓库 agent-net-guard 的 docs/feature/feature-net-guard.md、feature-public-release.md §5.1 C/H、
+#       feature-agent-rename.md §5.1 B（codex、嵌套与 Codex HUD）
+# 输出语言：AGENT_NET_GUARD_LANG=en|zh，否则读 ~/.config/agent-net-guard/lang 第一行，只认 zh，其余英文。
+#
+# 本脚本把所有参数原样交给真正的程序，因此自身不处理 -h/--help；看门狗的用法见 `agent-net-guard -h`。
+# 应急开关：AGENT_NET_GUARD=off claude ...（跳过检查与看门狗，会打印警告）。
+
+# 外部命令一律写绝对路径：不依赖调用方的 PATH（PATH 可能很短，也可能被普通用户目录劫持）。
+self_dir=$(cd -P -- "$(/usr/bin/dirname -- "$0")" && pwd -P)
+prog=${0##*/}
+
+# 只决定本脚本几句提示用哪种语言；不影响检查结果。
+lang=${AGENT_NET_GUARD_LANG:-}
+if [ -z "$lang" ] && [ -f "$HOME/.config/agent-net-guard/lang" ]; then
+  read -r lang < "$HOME/.config/agent-net-guard/lang" || :
+fi
+guard="$self_dir/agent-net-guard"
+
+# 提示一律写成“if [ "$lang" = zh ] 中文 else 英文”两段，单测按这个形状核对没有漏翻的中文。
+
+# 只守护这两个程序：被复制成别的名字时不能去 PATH 里找同名程序替它放行。
+case "$prog" in
+  claude|codex) ;;
+  *)
+    if [ "$lang" = zh ]; then
+      echo "[agent-net-guard] 本包装脚本只能以 claude 或 codex 的名字运行（当前：$prog）" >&2
+    else
+      echo "[agent-net-guard] this wrapper only works as claude or codex (now: $prog)" >&2
+    fi
+    exit 2 ;;
+esac
+
+# 层数兜底：Codex HUD 改版后若认不出它的包装，“包装 → HUD → 包装 → HUD …”会无限嵌套，这里截断。
+depth=$(( ${AGENT_NET_GUARD_DEPTH:-0} + 1 ))
+if [ "$depth" -gt 4 ]; then
+  if [ "$lang" = zh ]; then
+    echo "[agent-net-guard] 包装脚本嵌套过深（$depth 层），可能形成循环，不启动 $prog" >&2
+  else
+    echo "[agent-net-guard] wrappers are nested too deeply ($depth levels), probably a loop; not starting $prog" >&2
+  fi
+  exit 2
+fi
+AGENT_NET_GUARD_DEPTH=$depth; export AGENT_NET_GUARD_DEPTH
+
+# 嵌套判定：AGENT_NET_GUARD_ACTIVE 记着外层包装脚本的 PID。只有它还在、是本进程的祖先、且确实是包装脚本时，
+# 外层看门狗才覆盖得到本进程，这次可以不检查、不起看门狗。否则（外层已退出，例如从 HUD 的 tmux 分离后又在里面
+# 新开窗口；或本进程在 HUD 的 tmux 窗格里、外层不是祖先）必须照常检查，不能因为继承了变量就静默放行。
+nested=0
+if [ -n "${AGENT_NET_GUARD_ACTIVE:-}" ]; then
+  p=$$
+  i=0
+  while [ "$i" -lt 32 ]; do
+    p=$(/bin/ps -o ppid= -p "$p" 2>/dev/null | /usr/bin/tr -d ' ')
+    case "$p" in ''|0|1) break ;; esac
+    if [ "$p" = "$AGENT_NET_GUARD_ACTIVE" ]; then
+      # 防 PID 复用：祖先的命令行里得有本目录下的 claude 或 codex 包装脚本路径。
+      # 外层经 PATH 里未解析的链接目录启动时路径对不上，按非嵌套处理（多检查一次、多起一个看门狗），只会更严。
+      case "$(/bin/ps -o args= -p "$p" 2>/dev/null)" in
+        *"$self_dir"/claude|*"$self_dir"/claude\ *|*"$self_dir"/codex|*"$self_dir"/codex\ *) nested=1 ;;
+      esac
+      break
+    fi
+    i=$((i + 1))
+  done
+fi
+
+# 在 PATH 里找第一个不是本脚本的同名程序。必须跳过本目录，否则会无限递归调用自己。
+# 已在某个包装脚本之下（变量存在，不论外层是否还活着）时，再跳过 Codex HUD 的包装：HUD 的 CODEX_HUD_CODEX_BIN
+# 可能指回本脚本（HUD 安装时取 PATH 上第一个 codex），不跳过就会“包装 → HUD → 包装 → HUD”来回套。
+is_hud_wrapper() {
+  LC_ALL=C /usr/bin/head -n 5 "$1" 2>/dev/null | LC_ALL=C /usr/bin/grep -qE 'CODEX_HUD_CODEX_BIN|Managed by Codex HUD'
+}
+real=
+old_ifs=$IFS
+IFS=:
+set -f  # PATH 里的目录名不做通配展开
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  cand="$dir/$prog"
+  [ -f "$cand" ] && [ -x "$cand" ] || continue
+  cand_dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || continue
+  [ "$cand_dir" = "$self_dir" ] && continue
+  if [ -n "${AGENT_NET_GUARD_ACTIVE:-}" ] && is_hud_wrapper "$cand"; then
+    continue
+  fi
+  real=$cand
+  break
+done
+IFS=$old_ifs
+set +f
+if [ -z "$real" ]; then
+  if [ "$lang" = zh ]; then
+    echo "[agent-net-guard] PATH 里找不到真正的 $prog" >&2
+  else
+    echo "[agent-net-guard] cannot find the real $prog on PATH" >&2
+  fi
+  exit 127
+fi
+
+if [ "${AGENT_NET_GUARD:-}" = off ]; then
+  if [ "$lang" = zh ]; then
+    echo "[agent-net-guard] 警告：AGENT_NET_GUARD=off，本次不检查网络，流量可能经物理网卡直连" >&2
+  else
+    echo "[agent-net-guard] warning: AGENT_NET_GUARD=off, the network is not checked this time and traffic may go out directly" >&2
+  fi
+  exec "$real" "$@"
+fi
+
+if [ "$nested" = 1 ]; then
+  # 外层看门狗已覆盖本进程所在的整棵树（含它跟随的 HUD tmux 子树），这里只负责找到真程序。
+  exec "$real" "$@"
+fi
+
+/usr/bin/python3 "$guard" check --prog "$prog" || exit 75
+
+AGENT_NET_GUARD_ACTIVE=$$; export AGENT_NET_GUARD_ACTIVE
+
+# 这三个信号一律只用空函数接住：
+# - INT：Ctrl-C 会发给整个前台进程组，真正的程序自己处理；本脚本不能因此先退出。
+# - TERM/HUP：本脚本一旦先退出，看门狗会因父进程变化而退出，程序就在无人看管的状态下继续运行。
+# 不能写成 trap '' ...（忽略）：忽略状态会经 exec 继承给子进程，改变它对 Ctrl-C 的处理。
+trap ':' INT TERM HUP
+
+/usr/bin/python3 "$guard" watch --prog "$prog" --root $$ &
+guard_pid=$!
+
+# 必须在前台运行、不能 exec：程序若是交互 shell 的直接子进程，看门狗暂停它时 zsh 会报 suspended
+# 并收回终端，恢复后也回不到前台（2026-10-09 伪终端实测）。由本脚本在前台等待则不会惊动 zsh。
+"$real" "$@"
+rc=$?
+
+kill "$guard_pid" 2>/dev/null
+wait "$guard_pid" 2>/dev/null
+exit "$rc"

@@ -1,16 +1,19 @@
 #!/usr/bin/python3
-"""claude 网络闸门：只允许 claude 经 Clash（mihomo）出网，不合规时拒绝启动或暂停进程树。
+"""AI 工具网络闸门（agent-net-guard）：只允许 claude、codex 经 Clash（mihomo）出网，不合规时拒绝启动或暂停进程树。
 
 前置条件：
   - macOS，系统自带 /usr/bin/python3（3.9+），只用标准库；依赖系统命令 ps、lsof、ifconfig、route、osascript。
   - Clash Verge Rev 的 mihomo 控制接口 unix socket 当前用户可读（默认
-    /var/run/clash-verge-service/users/<uid>/verge-mihomo.sock，可用 CLAUDE_NET_GUARD_SOCK 覆盖）。
-  - 由同目录的包装脚本 `claude` 调用：先 `check`，通过后后台起 `watch --root <包装脚本 PID>`，再在前台运行真正的 claude。
-  - 本文件由 `claude-net-guard-setup install-shim` 原样复制到 PATH 最前的目录，由 /usr/bin/python3 直接运行，
-    没有包环境：只能 import 标准库，不得 import claude_net_guard 包内任何模块（方案 feature-public-release.md §5.1 C）。
+    /var/run/clash-verge-service/users/<uid>/verge-mihomo.sock，可用 AGENT_NET_GUARD_SOCK 覆盖）。
+  - 由同目录的包装脚本（同一份脚本装成 `claude`、`codex` 两个名字）调用：先 `check --prog <名>`，通过后后台起
+    `watch --prog <名> --root <包装脚本 PID>`，再在前台运行真正的程序。
+  - codex 经 Codex HUD 运行时，真 codex 可能在 HUD 起的私有 tmux 服务下、不在包装脚本的后代里，
+    watch 会跟随该服务（方案 docs/feature/feature-agent-rename.md §5.1 C1）。
+  - 本文件由 `agent-net-guard-setup install-shim` 原样复制到 PATH 最前的目录，由 /usr/bin/python3 直接运行，
+    没有包环境：只能 import 标准库，不得 import agent_net_guard 包内任何模块（方案 feature-public-release.md §5.1 C）。
 
 合规定义（方案：仓库 docs/feature/feature-net-guard.md §3）：
-  claude 进程树的外连只能到回环地址或经 TUN 网卡；本地地址是其它网卡、对端又是公网的连接，算“物理网卡直连”；
+  被守护程序（claude / codex）进程树的外连只能到回环地址或经 TUN 网卡；本地地址是其它网卡、对端又是公网的连接，算“物理网卡直连”；
   对端是 Clash tun.route-exclude-address 里的单台主机（用户设为直连的自有服务器）时不算违规；
   能在 mihomo /connections 里按源地址和源端口对上的连接，实际出站节点不得是直连 / 拒绝类型。
 
@@ -32,19 +35,19 @@ import time
 import urllib.parse
 
 # 与包的 __init__.__version__ 保持一致（发版检查核对）；这里单独写一份，因为本文件不能 import 包内模块。
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-PREFIX = "[claude-net-guard]"
-LOG_PATH = os.path.expanduser("~/Library/Logs/claude-net-guard.log")
+PREFIX = "[agent-net-guard]"
+LOG_PATH = os.path.expanduser("~/Library/Logs/agent-net-guard.log")
 
 # —— 输出语言（方案 §5.1 H）——
 # 只有显示给人看的那一刻才按语言取文字；日志一律英文（检索用），去重按“代码 + 参数”，与语言无关。
-LANG_ENV = "CLAUDE_NET_GUARD_LANG"
-LANG_FILE = os.path.expanduser("~/.config/claude-net-guard/lang")
+LANG_ENV = "AGENT_NET_GUARD_LANG"
+LANG_FILE = os.path.expanduser("~/.config/agent-net-guard/lang")
 
 # 每条：(英文, 中文)。同一条的两句占位符必须一致（单测 P10 检查）。
 MSGS = {
-    "notify_title": ("claude network guard", "claude 网络闸门"),
+    "notify_title": ("agent network guard ({prog})", "AI 工具网络闸门（{prog}）"),
     "ctl_unreachable": ("cannot reach the Clash controller ({sock}): {err}", "连不上 Clash 控制接口（{sock}）：{err}"),
     "ctl_http": ("Clash controller {method} {path} returned HTTP {status}",
                  "Clash 控制接口 {method} {path} 返回 HTTP {status}"),
@@ -64,18 +67,18 @@ MSGS = {
     "direct_chain": ("a connection used a direct outbound: {desc}", "连接走了直连出站：{desc}"),
     "direct_chain_kept": ("a connection used a direct outbound: {desc} (disconnect failed: {err})",
                           "连接走了直连出站：{desc}（断开失败：{err}）"),
-    "refuse_head": ("network is not compliant, claude was not started:", "网络不合规，已拒绝启动 claude："),
+    "refuse_head": ("network is not compliant, {prog} was not started:", "网络不合规，已拒绝启动 {prog}："),
     "refuse_hint": ("Restore the Clash TUN and proxy settings and try again. If Clash itself is broken you can skip the "
-                    "check once with CLAUDE_NET_GUARD=off (not recommended).",
-                    "恢复 Clash 的 TUN 与代理设置后重试；Clash 本身故障时可临时用 CLAUDE_NET_GUARD=off 跳过（不推荐）。"),
-    "paused": ("claude paused: {reasons}; it will continue once the network is compliant again",
-               "已暂停 claude：{reasons}；恢复合规后自动继续"),
-    "killed_session": ("the claude main process connected directly via a physical interface ({conn}); the session was "
-                       "ended. Use claude --resume once the network is fixed",
-                       "claude 主进程经物理网卡直连（{conn}），已结束会话；网络恢复后可用 claude --resume 继续"),
+                    "check once with AGENT_NET_GUARD=off (not recommended).",
+                    "恢复 Clash 的 TUN 与代理设置后重试；Clash 本身故障时可临时用 AGENT_NET_GUARD=off 跳过（不推荐）。"),
+    "paused": ("{prog} paused: {reasons}; it will continue once the network is compliant again",
+               "已暂停 {prog}：{reasons}；恢复合规后自动继续"),
+    "killed_session": ("the {prog} main process connected directly via a physical interface ({conn}); the session was "
+                       "ended. Use {resume} once the network is fixed",
+                       "{prog} 主进程经物理网卡直连（{conn}），已结束会话；网络恢复后可用 {resume} 继续"),
     "killed_proc": ("ended a child process that connected directly via a physical interface ({conn})",
                     "已结束经物理网卡直连的子进程（{conn}）"),
-    "resumed": ("the network is compliant again, claude continues", "网络已恢复合规，claude 已继续运行"),
+    "resumed": ("the network is compliant again, {prog} continues", "网络已恢复合规，{prog} 已继续运行"),
     "ks_broken_prefix": ("the killswitch is on but not working: {alert}", "整机断网开关已打开但失效：{alert}"),
     "ks_notice_prefix": ("killswitch notice: {alert}", "整机断网开关提醒：{alert}"),
     "ks_rules_broken": ("rules not in effect: {reason}", "规则失效：{reason}"),
@@ -100,21 +103,24 @@ MSGS = {
     "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),
     "ks.clash_not_configured": ("not configured", "未配置"),
     # argparse 帮助文字
-    "help_desc": ("claude network guard: lets claude reach the network only through Clash (TUN or a mihomo listener).",
-                  "claude 网络闸门：只允许经 Clash（TUN 或 mihomo 监听器）出网。"),
-    "help_epilog": ("Environment: CLAUDE_NET_GUARD_SOCK controller socket path; CLAUDE_NET_GUARD_PROBE_IP route probe IP "
-                    "(default 1.1.1.1); CLAUDE_NET_GUARD_INTERVAL poll interval in seconds (default 1); "
-                    "CLAUDE_NET_GUARD_LANG output language en|zh (default en, or ~/.config/claude-net-guard/lang).\n"
-                    "Examples:\n  claude-net-guard check\n  claude-net-guard watch --root 12345\n"
-                    "  CLAUDE_NET_GUARD_SOCK=/tmp/fake.sock claude-net-guard check",
-                    "环境变量：CLAUDE_NET_GUARD_SOCK 控制接口路径；CLAUDE_NET_GUARD_PROBE_IP 路由探测 IP（默认 1.1.1.1）；"
-                    "CLAUDE_NET_GUARD_INTERVAL 轮询间隔秒数（默认 1）；CLAUDE_NET_GUARD_LANG 输出语言 en|zh"
-                    "（默认 en，或 ~/.config/claude-net-guard/lang）。\n"
-                    "示例：\n  claude-net-guard check\n  claude-net-guard watch --root 12345\n"
-                    "  CLAUDE_NET_GUARD_SOCK=/tmp/fake.sock claude-net-guard check"),
+    "help_desc": ("agent network guard: lets claude and codex reach the network only through Clash (TUN or a mihomo "
+                  "listener).",
+                  "AI 工具网络闸门：只允许 claude、codex 经 Clash（TUN 或 mihomo 监听器）出网。"),
+    "help_epilog": ("Environment: AGENT_NET_GUARD_SOCK controller socket path; AGENT_NET_GUARD_PROBE_IP route probe IP "
+                    "(default 1.1.1.1); AGENT_NET_GUARD_INTERVAL poll interval in seconds (default 1); "
+                    "AGENT_NET_GUARD_LANG output language en|zh (default en, or ~/.config/agent-net-guard/lang).\n"
+                    "Examples:\n  agent-net-guard check\n  agent-net-guard check --prog codex\n  agent-net-guard watch --prog codex --root 12345\n"
+                    "  AGENT_NET_GUARD_SOCK=/tmp/fake.sock agent-net-guard check",
+                    "环境变量：AGENT_NET_GUARD_SOCK 控制接口路径；AGENT_NET_GUARD_PROBE_IP 路由探测 IP（默认 1.1.1.1）；"
+                    "AGENT_NET_GUARD_INTERVAL 轮询间隔秒数（默认 1）；AGENT_NET_GUARD_LANG 输出语言 en|zh"
+                    "（默认 en，或 ~/.config/agent-net-guard/lang）。\n"
+                    "示例：\n  agent-net-guard check\n  agent-net-guard check --prog codex\n  agent-net-guard watch --prog codex --root 12345\n"
+                    "  AGENT_NET_GUARD_SOCK=/tmp/fake.sock agent-net-guard check"),
     "help_check": ("check once before starting; exit 0 if compliant, otherwise print the reasons and exit 1",
                    "启动前检查一次，合规返回 0，否则打印原因并返回 1"),
     "help_watch": ("runtime watchdog for every descendant of --root", "运行期看门狗，监视 --root 的全部后代进程"),
+    "help_prog": ("which program the wrapper is guarding (claude or codex; default claude)",
+                  "包装脚本守护的是哪个程序（claude 或 codex，默认 claude）"),
     "help_root": ("PID of the wrapper script (the watchdog must be its child)", "包装脚本的 PID（看门狗必须是它的子进程）"),
 }
 
@@ -131,6 +137,10 @@ def resolve_lang():
     return "zh" if value == "zh" else "en"
 
 
+# 被守护的程序：包装脚本按自己的文件名传 --prog（方案 feature-agent-rename.md §5.1 B）。
+PROGS = ("claude", "codex")
+PROG = "claude"
+RESUME_CMDS = {"claude": "claude --resume", "codex": "codex resume --last"}
 LANG = resolve_lang()  # watch 只在启动时取一次，运行中改语言下一个新会话才生效
 
 
@@ -138,6 +148,9 @@ def msg(key, lang=None, **kw):
     """按语言取文字并格式化。绝不抛异常：闸门的拒绝 / 暂停路径不能因为取文字出错而改变结果（P15）。
     中文缺失或格式化失败退回英文；英文也失败时返回 key 加参数的原样文字。"""
     lang = lang or LANG
+    # 程序名与续接命令由包装脚本经 --prog 传入；文字里用 {prog}、{resume} 占位，调用处不必每次传。
+    kw.setdefault("prog", PROG)
+    kw.setdefault("resume", RESUME_CMDS.get(PROG, PROG))
     try:
         # 参数里的 Msg / KsReason 按同一语言展开：日志（英文）里不能混进用户语言的文字
         kw = {k: (v.text(lang) if isinstance(v, (Msg, KsReason)) else v) for k, v in kw.items()}
@@ -231,7 +244,7 @@ ALLOWED_REMOTE_NETS = [ipaddress.ip_network(n) for n in (
 # tun.route-exclude-address 里才放行：Clash 运行中的配置 claude 同一用户就能改，只认 Clash 名单的话，
 # claude 往里加一个公网 IP 就能让看门狗放行直连它。所以这份名单只能放在 root 所有、普通用户不可写的文件里，
 # 由 sudo killswitch-root config own-server add|remove 维护；文件缺失或不安全时按空名单处理（比放行更严）。
-CONFIG_DIR = "/Library/Application Support/claude-net-guard"
+CONFIG_DIR = "/Library/Application Support/clash-killswitch"
 CONFIG_PATH = CONFIG_DIR + "/config.json"
 CONFIG_MAX_BYTES = 64 * 1024
 
@@ -287,12 +300,12 @@ QUICK_MIN_GAP_S = 0.2
 MIHOMO_PROCESS_NAME = "verge-mihomo"
 
 # —— 整机断网开关（A）状态提醒 ——
-KS_STATUS_PATH = "/var/run/claude-killswitch.status"
+KS_STATUS_PATH = "/var/run/clash-killswitch.status"
 KS_CHECK_EVERY_FULL_CHECKS = 10
 # 守护进程每 10 s 自检一次；状态文件超过这么久没更新，说明守护进程停了。
 KS_STALE_S = 30.0
 # 名单提醒里给用户照抄的命令（整机断网开关安装位置，方案 §5.2）。
-KS_ROOT_CMD = "/usr/local/libexec/claude-killswitch/killswitch-root"
+KS_ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
 # 相邻两次完整检查的墙钟间隔超过它，视为电脑睡眠过（睡眠期间守护进程也不跑，状态必然陈旧，不能据此报警）。
 KS_AWAKE_GAP_S = 5.0
 
@@ -373,9 +386,9 @@ def find_mihomo_pid():
     """返回 Clash 内核 mihomo 的 PID，没在运行返回 None。
 
     pgrep 不返回僵尸进程，所以这里拿到的一定是活进程（快检靠这一点区分“刚退出、还没被回收”的旧进程）。
-    CLAUDE_NET_GUARD_MIHOMO_PID 仅供回归测试指定假进程；设了它就永远返回同一个 PID。
+    AGENT_NET_GUARD_MIHOMO_PID 仅供回归测试指定假进程；设了它就永远返回同一个 PID。
     """
-    override = os.environ.get("CLAUDE_NET_GUARD_MIHOMO_PID")
+    override = os.environ.get("AGENT_NET_GUARD_MIHOMO_PID")
     if override:
         try:
             return int(override)
@@ -389,7 +402,7 @@ def find_mihomo_pid():
 class RouteWatcher(object):
     """路由变化事件源：普通用户可读的 AF_ROUTE 原始 socket，非阻塞，只交给 kqueue 等待可读。
 
-    CLAUDE_NET_GUARD_EVENT_FIFO 仅供回归测试，用命名管道代替路由 socket，每读到一行算一次路由变化。
+    AGENT_NET_GUARD_EVENT_FIFO 仅供回归测试，用命名管道代替路由 socket，每读到一行算一次路由变化。
     管道以读写方式打开：自己占着一个写端，打开不阻塞，测试方关掉写端后也不会一直“读到结尾”而空转。
     """
 
@@ -466,7 +479,7 @@ class EventWaiter(object):
         self.pid = None             # 当前要盯的 mihomo PID（来自最近一次 find_mihomo_pid）
         self.registered_pid = None  # 已在 kqueue 注册过退出事件的 PID
         self.exited_pid = None      # 已确认退出的 PID，不再注册
-        self.pid_is_override = bool(os.environ.get("CLAUDE_NET_GUARD_MIHOMO_PID"))
+        self.pid_is_override = bool(os.environ.get("AGENT_NET_GUARD_MIHOMO_PID"))
 
     def close(self):
         """出错退回定时检查时释放 kqueue 与事件源；关闭失败不影响看门狗继续运行。"""
@@ -721,20 +734,125 @@ def split_endpoint(text):
         return None, None
 
 
-def process_tree(root, exclude_root):
-    """返回 (root 的全部后代 PID 列表, root 的直接子进程集合)，排除 exclude_root 及其后代（看门狗自身）。"""
-    out = run_cmd(["ps", "-A", "-o", "pid=,ppid="]) or ""
-    children = {}
+# Codex HUD 的私有 tmux socket：固定在 HUD 状态目录的 codex-hud/tmux/ 下、以 .sock 结尾（HUD cli.mjs 的
+# createPrivateTmuxSocketPath）。只认这一种，用户自己 tmux -S 起的会话即使被树里的程序 attach 也不并入。
+# 路径不含空白才能从命令行里可靠切出来；含空白时不跟随（见 ProcTree.hud_skipped）。
+HUD_SOCKET_RE = re.compile(r"(?:^|\s)-S\s+(\S*/codex-hud/tmux/[^/\s]+\.sock)(?=\s|$)")
+HUD_SOCKET_HINT = "/codex-hud/tmux/"
+HUD_RUN_MARK = "__run-codex"   # HUD 窗格里运行 codex 的那一层（另一个窗格是联网刷新额度的状态栏，不是主进程）
+
+
+class ProcTree(object):
+    """一次进程表快照的结果。
+
+    pids：要管的全部进程（root 的后代 + 已跟随的 HUD 私有 tmux 服务的后代；看门狗自身及其后代除外）。
+          tmux 服务进程本身不在其中：暂停时由 cmd_watch 另外先停服务、恢复时最后放开（见 pause 的注释）；
+    tops：主进程链的起点（root 的直接子进程 + 各 tmux 服务下命令行含 __run-codex 的直接子进程）；
+    children：父 PID → 子 PID 列表（已去掉看门狗自身）；
+    new_servers：本轮新开始跟随的 [(服务 PID, socket)]；hud_skipped：见到 HUD socket 但路径含空白、无法跟随。"""
+
+    def __init__(self, pids, tops, children, new_servers=(), hud_skipped=False):
+        self.pids, self.tops, self.children = pids, tops, children
+        self.new_servers, self.hud_skipped = list(new_servers), hud_skipped
+
+
+def _is_tmux(args):
+    first = args.split(None, 1)[0] if args.strip() else ""
+    return os.path.basename(first) == "tmux"
+
+
+def _hud_socket(args):
+    m = HUD_SOCKET_RE.search(args)
+    return m.group(1) if m else None
+
+
+def process_tree(root, exclude_root, followed=None):
+    """取 root 的进程树，并跟随 Codex HUD 的私有 tmux 服务（方案 feature-agent-rename.md §5.1 C1）。
+
+    HUD 不在 tmux 里时会起一个私有 tmux 服务（父进程为 1），真 codex 跑在它的窗格里、不在 root 的后代中。
+    followed 是调用方（watch）保存的 {服务 PID: socket}：一旦发现就一直跟随，直到该 PID 不在或命令行对不上
+    （防 PID 复用）；不依赖当轮树里是否还有 tmux 客户端——HUD 在 new-session 与 attach 之间有几条短命令，
+    中间存在没有客户端的空隙。"""
+    if followed is None:
+        followed = {}
+    out = run_cmd(["ps", "-A", "-o", "pid=,ppid=,args="]) or ""
+    procs = {}
     for line in out.splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
-            children.setdefault(int(fields[1]), []).append(int(fields[0]))
-    found, stack = [], [p for p in children.get(root, []) if p != exclude_root]
-    while stack:
-        pid = stack.pop()
-        found.append(pid)
-        stack.extend(p for p in children.get(pid, []) if p != exclude_root)
-    return found, set(p for p in children.get(root, []) if p != exclude_root)
+        # 只切两刀：PID、PPID 之后整段都是命令行（里面的路径可能含空格）
+        fields = line.split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            procs[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) > 2 else "")
+    children = {}
+    for pid, (ppid, _args) in procs.items():
+        if pid != exclude_root:
+            children.setdefault(ppid, []).append(pid)
+
+    def descendants(starts):
+        found, stack = [], list(starts)
+        while stack:
+            pid = stack.pop()
+            found.append(pid)
+            stack.extend(children.get(pid, []))
+        return found
+
+    own = descendants(children.get(root, []))
+    new_servers, hud_skipped = [], False
+    for pid in own:
+        args = procs.get(pid, (0, ""))[1]
+        if not _is_tmux(args):
+            continue
+        sock = _hud_socket(args)
+        if sock is None:
+            hud_skipped = hud_skipped or HUD_SOCKET_HINT in args
+            continue
+        for spid, (sppid, sargs) in procs.items():
+            if (spid not in followed and sppid == 1 and _is_tmux(sargs) and "new-session" in sargs
+                    and _hud_socket(sargs) == sock):
+                followed[spid] = sock
+                new_servers.append((spid, sock))
+    for spid, sock in list(followed.items()):
+        sppid, sargs = procs.get(spid, (0, ""))
+        if sppid != 1 or not _is_tmux(sargs) or _hud_socket(sargs) != sock:
+            del followed[spid]
+
+    pids, seen = [], set()
+    for pid in own:
+        if pid not in seen:
+            seen.add(pid)
+            pids.append(pid)
+    tops = set(children.get(root, []))
+    for spid in followed:
+        kids = children.get(spid, [])
+        tops |= {k for k in kids if HUD_RUN_MARK in procs.get(k, (0, ""))[1]}
+        for pid in descendants(kids):
+            if pid not in seen:
+                seen.add(pid)
+                pids.append(pid)
+    return ProcTree(pids, tops, children, new_servers, hud_skipped)
+
+
+def main_chain(tops, children, conn_pids, ends):
+    """主进程链（方案 §5.1 C2）：主进程自己直连只能结束整个会话，子进程直连只结束那一个，所以要认准“本体”。
+
+    从每个起点往下走：当前节点恰好一个子进程、本轮没有任何带对端的连接（含回环、TUN）、也不在 ends 里，
+    就把它的唯一子进程也算主进程——这些是只转发不联网的外壳（HUD 的 node、codex.js 的 node）。
+    一旦某节点有过连接就记进 ends（调用方保存，每轮先与现存进程取交集），以后链到它即停：
+    走代理监听端口时 API 连接对端是 127.0.0.1、原生程序空闲时可能一条连接都没有，都不能越过它，
+    否则会把它唯一的工具子进程误当主进程。claude 原生程序第一层就有连接，链停在第一层，与 0.1.0 相同。"""
+    chain = set()
+    for top in tops:
+        node, depth = top, 0
+        while node is not None and depth < 64:
+            chain.add(node)
+            depth += 1
+            if node in conn_pids:
+                ends.add(node)
+                break
+            if node in ends:
+                break
+            kids = children.get(node, [])
+            node = kids[0] if len(kids) == 1 else None
+    return chain
 
 
 def list_sockets(pids):
@@ -756,9 +874,10 @@ def list_sockets(pids):
 
 
 def find_violations(sock_path, status, pids):
-    """连接检查（L2）。返回 (物理网卡直连列表, 直连出站列表)。
+    """连接检查（L2）。返回 (物理网卡直连列表, 直连出站列表, 本轮全部连接)。
 
-    物理网卡直连元素为 (pid, 描述)；直连出站元素为 (mihomo 连接 id, 描述)。
+    物理网卡直连元素为 (pid, 描述)；直连出站元素为 (mihomo 连接 id, 描述)；
+    全部连接即 list_sockets 的结果，供主进程链判定“谁有连接”，免得再调一次 lsof。
     """
     sockets = list_sockets(pids)
     loopback = [ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128")]
@@ -786,12 +905,12 @@ def find_violations(sock_path, status, pids):
             if leaf_type in NON_PROXY_TYPES or chains[0] in ("DIRECT", "REJECT"):
                 bad_chain.append((conn.get("id", ""), "{} via outbound {} ({}, host={})".format(
                     to_match[key], chains[0], leaf_type or "?", meta.get("host", ""))))
-    return direct, bad_chain
+    return direct, bad_chain, sockets
 
 
 def log_event(root, event, **fields):
     """追加一行到日志文件；日志失败不影响闸门本身。"""
-    parts = ["{} {} root={} event={}".format(time.strftime("%Y-%m-%d %H:%M:%S"), PREFIX, root, event)]
+    parts = ["{} {} root={} event={} prog={}".format(time.strftime("%Y-%m-%d %H:%M:%S"), PREFIX, root, event, PROG)]
     parts.extend("{}={}".format(k, json.dumps(v, ensure_ascii=False)) for k, v in fields.items())
     try:
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
@@ -871,11 +990,29 @@ def cmd_watch(args):
     paused, ok_rounds = False, 0
     # 快检沿用最近一次完整检查得到的进程树，不现取（ps 要 0.1 s 以上）；随后的完整检查再补停新起的子进程。
     pids, mains = [], set()
+    followed = {}   # 已跟随的 HUD 私有 tmux 服务 {PID: socket}，见 process_tree
+    ends = set()    # 主进程链终点（有过连接的进程），见 main_chain
+    hud_skip_logged = False
+    # 暂停时一并停住的 HUD 私有 tmux 服务。tmux 发现窗格里的程序被停，会立即 killpg(SIGCONT) 把整个窗格
+    # 进程组放开（2026-12-17 本机 tmux 3.7b 实测），暂停就形同虚设；先停住服务它就无从插手。
+    # 恢复、结束会话时都要放开它们：恢复时排在窗格程序之后，结束时排在 SIGKILL 之后，让服务自己收尾退出。
+    stopped_servers = {}   # {服务 PID: socket}
     counters = {"quick_ok": 0, "quick_pause": 0, "full_checks": 0}
     log_event(root, "watch_start", interval_s=args.interval)
 
     def log_error(reason):
         log_event(root, "watch_error", reason=reason)
+
+    def release_servers():
+        """放开暂停时停住的 tmux 服务。必须在窗格程序恢复或被结束之后调用（见 stopped_servers 的注释）。
+        发信号前再核一次命令行仍是同一 socket 的 tmux：暂停期间服务若被外部结束、PID 被复用，不去碰无关进程。"""
+        for spid, sock in sorted(stopped_servers.items()):
+            out = run_cmd(["ps", "-o", "args=", "-p", str(spid)])
+            # ps 超时或出错（None）时照样放开：不放就再没有机会放，HUD 会话会一直停着；
+            # 只有拿到了命令行、确认已不是那个 tmux 服务时才跳过。
+            if out is None or (_is_tmux(out.strip()) and _hud_socket(out.strip()) == sock):
+                signal_all([spid], signal.SIGCONT)
+        stopped_servers.clear()
 
     def pause(reasons, triggers):
         """reasons 是 Msg 列表。"""
@@ -884,6 +1021,9 @@ def cmd_watch(args):
         nonlocal paused, ok_rounds
         ok_rounds = 0
         # 暂停期间每次都重发 SIGSTOP，把上一轮之后新起的子进程也一起停住。
+        # 顺序不能反：先停 tmux 服务，再停窗格里的程序，否则服务会抢在被停之前把窗格放开。
+        stopped_servers.update(followed)
+        signal_all(sorted(followed), signal.SIGSTOP)
         signal_all(pids, signal.SIGSTOP)
         if not paused:
             paused = True
@@ -894,159 +1034,186 @@ def cmd_watch(args):
 
     # 事件源（路由 socket / 测试管道 / kqueue）出错时退回定时检查，不能让看门狗整个退出、claude 失去保护。
     try:
-        waiter = EventWaiter(RouteWatcher(os.environ.get("CLAUDE_NET_GUARD_EVENT_FIFO")), log_error)
+        waiter = EventWaiter(RouteWatcher(os.environ.get("AGENT_NET_GUARD_EVENT_FIFO")), log_error)
     except OSError as exc:
         log_error("event wait unavailable, falling back to timed checks: {}".format(exc))
         waiter = SleepWaiter()
     mihomo_pid = find_mihomo_pid()
     waiter.set_pid(mihomo_pid)
-    quick_device_override = os.environ.get("CLAUDE_NET_GUARD_QUICK_DEVICE")
+    quick_device_override = os.environ.get("AGENT_NET_GUARD_QUICK_DEVICE")
     tun_device = ""  # 最近一次成功完整检查里的 TUN 网卡名；完整检查出错时保留旧值
     pending = set()  # 尚未处理的事件触发原因，0.2 s 内到达的路由事件在这里合并
     last_quick_at = -QUICK_MIN_GAP_S
     next_full_at = time.monotonic()  # 启动后立即做第一次完整检查
-    ks_path = os.environ.get("CLAUDE_NET_GUARD_KS_STATUS") or KS_STATUS_PATH
+    ks_path = os.environ.get("AGENT_NET_GUARD_KS_STATUS") or KS_STATUS_PATH
     awake_since_wall = last_full_wall = time.time()
     ks_last_alert = None
     own_state_last = None  # 设置文件状态上次记日志时的值，只在变化时记 own_servers_config
 
-    while not stopping["flag"] and os.getppid() == root:
-        now = time.monotonic()
-        # —— 事件快检：mihomo 退出不节流；路由变化与上次快检至少间隔 QUICK_MIN_GAP_S ——
-        if pending and ("mihomo_exit" in pending or now - last_quick_at >= QUICK_MIN_GAP_S):
-            triggers, pending = pending, set()
-            reasons, new_mihomo_pid = quick_check(
-                triggers, mihomo_pid, mihomo_pid is not None and waiter.exited_pid == mihomo_pid,
-                quick_device_override or tun_device, args.probe_ip, log_error)
-            # 只在 pgrep 取到新 PID 时更新：把已退出的旧 PID 再交给 set_pid 会清掉“已退出”标记，
-            # 下一次等待又去注册它、立刻报 ESRCH，形成空转。
-            if new_mihomo_pid != mihomo_pid:
-                mihomo_pid = new_mihomo_pid
-                waiter.set_pid(mihomo_pid)
-            last_quick_at = time.monotonic()
+    try:
+        while not stopping["flag"] and os.getppid() == root:
+            now = time.monotonic()
+            # —— 事件快检：mihomo 退出不节流；路由变化与上次快检至少间隔 QUICK_MIN_GAP_S ——
+            if pending and ("mihomo_exit" in pending or now - last_quick_at >= QUICK_MIN_GAP_S):
+                triggers, pending = pending, set()
+                reasons, new_mihomo_pid = quick_check(
+                    triggers, mihomo_pid, mihomo_pid is not None and waiter.exited_pid == mihomo_pid,
+                    quick_device_override or tun_device, args.probe_ip, log_error)
+                # 只在 pgrep 取到新 PID 时更新：把已退出的旧 PID 再交给 set_pid 会清掉“已退出”标记，
+                # 下一次等待又去注册它、立刻报 ESRCH，形成空转。
+                if new_mihomo_pid != mihomo_pid:
+                    mihomo_pid = new_mihomo_pid
+                    waiter.set_pid(mihomo_pid)
+                last_quick_at = time.monotonic()
+                if reasons:
+                    counters["quick_pause"] += 1
+                    pause(reasons, triggers)
+                else:
+                    counters["quick_ok"] += 1
+                # 快检之后照常进入完整检查的节拍，不跳过：PID、网卡名缓存与恢复计数都靠它推进。
+                continue
+
+            if now < next_full_at:
+                timeout_s = next_full_at - now
+                if pending:
+                    timeout_s = min(timeout_s, last_quick_at + QUICK_MIN_GAP_S - now)
+                try:
+                    pending |= waiter.wait_for_event(timeout_s) - {"timer"}
+                except OSError as exc:
+                    log_error("event wait failed, falling back to timed checks: {}".format(exc))
+                    waiter.close()
+                    waiter = SleepWaiter()
+                continue
+
+            # —— 完整检查 ——
+            counters["full_checks"] += 1
+            tree = process_tree(root, me, followed)
+            pids = tree.pids
+            for spid, sock in tree.new_servers:
+                log_event(root, "tmux_follow", socket=sock, server=spid)
+            if tree.hud_skipped and not hud_skip_logged:
+                log_event(root, "tmux_follow_skip", reason="space")
+                hud_skip_logged = True
+            ends &= set(pids)
+            own_servers, own_state = load_own_servers(args.config)
+            if own_state != own_state_last:
+                log_event(root, "own_servers_config", state=own_state, count=len(own_servers))
+                own_state_last = own_state
+            try:
+                status = check_status(args.sock, args.probe_ip, own_servers)
+                direct, bad_chain, sockets = find_violations(args.sock, status, pids)
+                mains = main_chain(tree.tops, tree.children, {s[0] for s in sockets}, ends)
+            except Exception as exc:  # 失败即关闭：检查本身出错时宁可暂停，也不放任未经检查的流量。
+                status = Status()
+                status.reasons.append(Msg("check_error", err="{}: {}".format(type(exc).__name__, exc)))
+                direct, bad_chain = [], []
+                mains = set(tree.tops)   # 拿不到连接表：退化为 0.1.0 的“直接子进程即主进程”
+            if status.device:
+                tun_device = status.device
+
+            session_killed = False
+            for pid, desc in direct:
+                if pid in mains:
+                    # 主进程自己走了物理网卡：已建立的连接会一直绑在物理网卡上，暂停后无法恢复，只能结束会话。
+                    # 用 SIGKILL 而不是 SIGTERM：被暂停的进程要先恢复才能处理 SIGTERM，恢复的那一刻还会继续发数据。
+                    signal_all(pids, signal.SIGKILL)
+                    release_servers()
+                    session_killed = True
+                    log_event(root, "kill_session", reason="direct via physical interface", conn=desc, chain=sorted(mains))
+                    notifier.send(msg("killed_session", conn=desc))
+                else:
+                    signal_all([pid], signal.SIGKILL)
+                    log_event(root, "kill_proc", reason="direct via physical interface", conn=desc, chain=sorted(mains))
+                    notifier.send(msg("killed_proc", conn=desc))
+            reasons = list(status.reasons)
+            for conn_id, desc in bad_chain:
+                try:
+                    ctl_request(args.sock, "DELETE", "/connections/" + urllib.parse.quote(conn_id, safe=""))
+                    reasons.append(Msg("direct_chain", desc=desc))
+                except ControllerError as exc:
+                    reasons.append(Msg("direct_chain_kept", desc=desc, err=exc.reason()))
+
+            # 已结束整个会话：本轮不再暂停，免得把刚放开、正在收尾的 tmux 服务又停住。
             if reasons:
-                counters["quick_pause"] += 1
-                pause(reasons, triggers)
-            else:
-                counters["quick_ok"] += 1
-            # 快检之后照常进入完整检查的节拍，不跳过：PID、网卡名缓存与恢复计数都靠它推进。
-            continue
+                if not session_killed:
+                    pause(reasons, {"timer"})
+            elif paused:
+                ok_rounds += 1
+                if ok_rounds >= RESUME_AFTER_OK_ROUNDS:
+                    paused, ok_rounds = False, 0
+                    signal_all(pids, signal.SIGCONT)
+                    release_servers()
+                    # 恢复后让界面重绘一次，把暂停期间写进终端的提示盖掉。
+                    signal_all(sorted(mains), signal.SIGWINCH)
+                    log_event(root, "resume", pids=pids)
+                    notifier.send(msg("resumed"))
 
-        if now < next_full_at:
-            timeout_s = next_full_at - now
-            if pending:
-                timeout_s = min(timeout_s, last_quick_at + QUICK_MIN_GAP_S - now)
+            # 每次完整检查后重取 mihomo PID：Clash 重启后换了新 PID，下一次等待时注册它的退出事件。
+            mihomo_pid = find_mihomo_pid()
+            waiter.set_pid(mihomo_pid)
+
+            # —— 整机断网开关（A）状态提醒：只提醒，不暂停 claude ——
+            now_wall = time.time()
+            # 间隔调大（如测试设 5 s）时相邻完整检查本来就超过 5 s，阈值跟着放宽，否则永远判“睡过”、陈旧提醒失效。
+            if now_wall - last_full_wall > max(KS_AWAKE_GAP_S, args.interval + 4):
+                awake_since_wall = now_wall
+            last_full_wall = now_wall
+            if counters["full_checks"] % KS_CHECK_EVERY_FULL_CHECKS == 0:
+                alert, alert_fields, alert_kind = read_killswitch_alert(ks_path, now_wall, awake_since_wall)
+                # 失效与名单提醒共用“上次原因”：原因在两类之间切换也会重新记一条。
+                if alert and alert != ks_last_alert:
+                    event = "killswitch_broken" if alert_kind == "broken" else "killswitch_notice"
+                    log_event(root, event, reason=str(alert), **alert_fields)
+                if alert:
+                    prefix = "ks_broken_prefix" if alert_kind == "broken" else "ks_notice_prefix"
+                    notifier.send(msg(prefix, alert=alert.text()))
+                ks_last_alert = alert
+
+            # 最小间隔从本次完整检查结束算起，与改动前“检查完再 sleep(interval)”一致；事件只提前触发快检。
+            next_full_at = time.monotonic() + args.interval
+    finally:
+        # 正常退出与任何异常退出都走这里（0.2.0 前异常退出时暂停中的进程树会一直停着；现在还停着 HUD 的 tmux 服务）。
+        if paused:
+            # 退出时进程树仍在暂停：恢复会放出流量、留着又会变成永久停住的孤儿，所以直接结束。
             try:
-                pending |= waiter.wait_for_event(timeout_s) - {"timer"}
-            except OSError as exc:
-                log_error("event wait failed, falling back to timed checks: {}".format(exc))
-                waiter.close()
-                waiter = SleepWaiter()
-            continue
-
-        # —— 完整检查 ——
-        counters["full_checks"] += 1
-        pids, mains = process_tree(root, me)
-        own_servers, own_state = load_own_servers(args.config)
-        if own_state != own_state_last:
-            log_event(root, "own_servers_config", state=own_state, count=len(own_servers))
-            own_state_last = own_state
-        try:
-            status = check_status(args.sock, args.probe_ip, own_servers)
-            direct, bad_chain = find_violations(args.sock, status, pids)
-        except Exception as exc:  # 失败即关闭：检查本身出错时宁可暂停，也不放任未经检查的流量。
-            status = Status()
-            status.reasons.append(Msg("check_error", err="{}: {}".format(type(exc).__name__, exc)))
-            direct, bad_chain = [], []
-        if status.device:
-            tun_device = status.device
-
-        for pid, desc in direct:
-            if pid in mains:
-                # 主进程自己走了物理网卡：已建立的连接会一直绑在物理网卡上，暂停后无法恢复，只能结束会话。
-                # 用 SIGKILL 而不是 SIGTERM：被暂停的进程要先恢复才能处理 SIGTERM，恢复的那一刻还会继续发数据。
-                signal_all(pids, signal.SIGKILL)
-                log_event(root, "kill_session", reason="direct via physical interface", conn=desc)
-                notifier.send(msg("killed_session", conn=desc))
-            else:
-                signal_all([pid], signal.SIGKILL)
-                log_event(root, "kill_proc", reason="direct via physical interface", conn=desc)
-                notifier.send(msg("killed_proc", conn=desc))
-        reasons = list(status.reasons)
-        for conn_id, desc in bad_chain:
-            try:
-                ctl_request(args.sock, "DELETE", "/connections/" + urllib.parse.quote(conn_id, safe=""))
-                reasons.append(Msg("direct_chain", desc=desc))
-            except ControllerError as exc:
-                reasons.append(Msg("direct_chain_kept", desc=desc, err=exc.reason()))
-
-        if reasons:
-            pause(reasons, {"timer"})
-        elif paused:
-            ok_rounds += 1
-            if ok_rounds >= RESUME_AFTER_OK_ROUNDS:
-                paused, ok_rounds = False, 0
-                signal_all(pids, signal.SIGCONT)
-                # 恢复后让界面重绘一次，把暂停期间写进终端的提示盖掉。
-                signal_all(sorted(mains), signal.SIGWINCH)
-                log_event(root, "resume", pids=pids)
-                notifier.send(msg("resumed"))
-
-        # 每次完整检查后重取 mihomo PID：Clash 重启后换了新 PID，下一次等待时注册它的退出事件。
-        mihomo_pid = find_mihomo_pid()
-        waiter.set_pid(mihomo_pid)
-
-        # —— 整机断网开关（A）状态提醒：只提醒，不暂停 claude ——
-        now_wall = time.time()
-        # 间隔调大（如测试设 5 s）时相邻完整检查本来就超过 5 s，阈值跟着放宽，否则永远判“睡过”、陈旧提醒失效。
-        if now_wall - last_full_wall > max(KS_AWAKE_GAP_S, args.interval + 4):
-            awake_since_wall = now_wall
-        last_full_wall = now_wall
-        if counters["full_checks"] % KS_CHECK_EVERY_FULL_CHECKS == 0:
-            alert, alert_fields, alert_kind = read_killswitch_alert(ks_path, now_wall, awake_since_wall)
-            # 失效与名单提醒共用“上次原因”：原因在两类之间切换也会重新记一条。
-            if alert and alert != ks_last_alert:
-                event = "killswitch_broken" if alert_kind == "broken" else "killswitch_notice"
-                log_event(root, event, reason=str(alert), **alert_fields)
-            if alert:
-                prefix = "ks_broken_prefix" if alert_kind == "broken" else "ks_notice_prefix"
-                notifier.send(msg(prefix, alert=alert.text()))
-            ks_last_alert = alert
-
-        # 最小间隔从本次完整检查结束算起，与改动前“检查完再 sleep(interval)”一致；事件只提前触发快检。
-        next_full_at = time.monotonic() + args.interval
-
-    if paused:
-        # 退出时进程树仍在暂停：恢复会放出流量、留着又会变成永久停住的孤儿，所以直接结束。
-        pids, _ = process_tree(root, me)
-        signal_all(pids, signal.SIGKILL)
-        log_event(root, "kill_session", reason="watchdog exited while processes were paused", pids=pids)
-    log_event(root, "watch_stop", **counters)
+                pids = process_tree(root, me, followed).pids
+            except Exception:  # noqa: BLE001  取不到新进程树就用最近一次的，总比不结束强
+                pass
+            signal_all(pids, signal.SIGKILL)
+            release_servers()
+            log_event(root, "kill_session", reason="watchdog exited while processes were paused", pids=pids)
+        else:
+            release_servers()
+        log_event(root, "watch_stop", **counters)
     return EXIT_OK
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="claude-net-guard",
+        prog="agent-net-guard",
         description=msg("help_desc"),
         epilog=msg("help_epilog"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command")
     parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
-    sub.add_parser("check", help=msg("help_check"))
+    check = sub.add_parser("check", help=msg("help_check"))
     watch = sub.add_parser("watch", help=msg("help_watch"))
+    for p in (check, watch):
+        p.add_argument("--prog", choices=PROGS, default="claude", help=msg("help_prog"))
     watch.add_argument("--root", type=int, required=True, help=msg("help_root"))
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help(sys.stderr)
         return 2
+    global PROG
+    PROG = args.prog
     uid = os.getuid()
-    args.sock = os.environ.get("CLAUDE_NET_GUARD_SOCK") or \
+    args.sock = os.environ.get("AGENT_NET_GUARD_SOCK") or \
         "/var/run/clash-verge-service/users/{}/verge-mihomo.sock".format(uid)
-    args.probe_ip = os.environ.get("CLAUDE_NET_GUARD_PROBE_IP") or DEFAULT_PROBE_IP
+    args.probe_ip = os.environ.get("AGENT_NET_GUARD_PROBE_IP") or DEFAULT_PROBE_IP
     args.config = CONFIG_PATH
     try:
-        args.interval = float(os.environ.get("CLAUDE_NET_GUARD_INTERVAL") or DEFAULT_INTERVAL_S)
+        args.interval = float(os.environ.get("AGENT_NET_GUARD_INTERVAL") or DEFAULT_INTERVAL_S)
     except ValueError:
         args.interval = DEFAULT_INTERVAL_S
     return cmd_check(args) if args.command == "check" else cmd_watch(args)

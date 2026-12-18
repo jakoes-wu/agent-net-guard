@@ -26,7 +26,7 @@ jobs:
       - name: Install tools
         run: python -m pip install pyflakes build twine
       - name: Lint
-        run: python -m pyflakes src tests src/claude_net_guard/data/killswitch/killswitch-root
+        run: python -m pyflakes src tests src/agent_net_guard/data/killswitch/killswitch-root
       - name: Tests must not hard-code home directories
         run: "! grep -rnE '/Users/|/home/' tests --include='*.py'"
       - name: README must use absolute links
@@ -39,8 +39,8 @@ jobs:
         run: bash scripts/check_public.sh
       - name: Shell syntax
         run: |
-          sh -n src/claude_net_guard/data/claude
-          sh -n src/claude_net_guard/data/killswitch/install-root.sh
+          sh -n src/agent_net_guard/data/agent-shim
+          sh -n src/agent_net_guard/data/killswitch/install-root.sh
       - name: Unit tests
         # tests/run.py is not run here: it needs a real Clash Verge Rev with TUN on (see CONTRIBUTING.md).
         run: python -m unittest -v tests.test_killswitch tests.test_public
@@ -50,8 +50,12 @@ jobs:
           twine check --strict dist/*
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install dist/*.whl
-          /tmp/venv/bin/claude-net-guard -h
-          /tmp/venv/bin/claude-killswitch -h
-          /tmp/venv/bin/claude-net-guard-setup -h
-          /tmp/venv/bin/claude-net-guard-setup killswitch-files --out /tmp/ks
+          /tmp/venv/bin/agent-net-guard -h
+          /tmp/venv/bin/clash-killswitch -h
+          /tmp/venv/bin/agent-net-guard-setup -h
+          /tmp/venv/bin/agent-net-guard-setup killswitch-files --out /tmp/ks
           ls -l /tmp/ks
+          /tmp/venv/bin/agent-net-guard-setup install-shim --dir /tmp/shim
+          test -x /tmp/shim/claude && test -x /tmp/shim/codex
+          /tmp/venv/bin/agent-net-guard-setup install-shim --dir /tmp/shim1 --programs codex
+          test -x /tmp/shim1/codex && test ! -e /tmp/shim1/claude
