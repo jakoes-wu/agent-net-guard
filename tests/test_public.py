@@ -819,8 +819,13 @@ class R3Wrapper(TmpCase):
         self.write("hud/codex", "#!/bin/sh\n# Managed by Codex HUD\nexport CODEX_HUD_CODEX_BIN={w}/codex\n"
                                 "echo hit >> {h}\nexec \"$CODEX_HUD_CODEX_BIN\" \"$@\"\n".format(w=self.wbin, h=self.hud_hit),
                    0o755)
+        # 假程序退出前等看门狗把调用记下（最多约 3 秒）：包装脚本在程序退出后会立即结束看门狗，
+        # 慢机器（CI）上假看门狗还没写记录就被结束，calls 里会缺 watch。只在已起看门狗（变量已设）时等。
+        wait = ('if [ -n "${{AGENT_NET_GUARD_ACTIVE:-}}" ]; then i=0; while [ $i -lt 30 ]; do '
+                '/usr/bin/grep -q "^watch " "{r}" 2>/dev/null && break; /bin/sleep 0.1; i=$((i+1)); done; fi\n')
         for name, rc in (("claude", 7), ("codex", 9)):
-            self.write("real/" + name, "#!/bin/sh\necho REAL-{n} \"$@\"\nexit {rc}\n".format(n=name, rc=rc), 0o755)
+            self.write("real/" + name, "#!/bin/sh\necho REAL-{n} \"$@\"\n".format(n=name)
+                       + wait.format(r=os.path.join(self.tmp, "record")) + "exit {rc}\n".format(rc=rc), 0o755)
 
     @staticmethod
     def slurp(path):
