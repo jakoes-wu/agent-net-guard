@@ -2,7 +2,7 @@
 
 整机断网开关打开后，本机只能经 Clash 上公网：Clash 退出、被切成直连，或者某个程序绕开 Clash 直连公网时，这些流量都会被系统防火墙（pf）丢掉。局域网（路由器、局域网里的其它设备）不受影响。设计与实测记录见 [方案文档](../feature/feature-killswitch.md)。
 
-本手册按 0.1.0 版编写，命令与提示文字摘自 `src/agent_net_guard/data/killswitch/killswitch-root` 和 `src/agent_net_guard/killswitch_status.py`。下文示例是中文输出：root 程序的语言用 `sudo /usr/local/libexec/clash-killswitch/killswitch-root config set-lang zh` 设置，`clash-killswitch` 的语言用 `agent-net-guard-setup lang zh` 设置，两者默认都是英文。
+本手册按 0.2.0 版编写，命令与提示文字摘自 `src/agent_net_guard/data/killswitch/killswitch-root` 和 `src/agent_net_guard/killswitch_status.py`。下文示例是中文输出：root 程序的语言用 `sudo /usr/local/libexec/clash-killswitch/killswitch-root config set-lang zh` 设置，`clash-killswitch` 的语言用 `agent-net-guard-setup lang zh` 设置，两者默认都是英文。
 
 ## 1. 先记住三件事
 
@@ -280,7 +280,7 @@ KS=/usr/local/libexec/clash-killswitch/killswitch-root
 exit
 ```
 
-**装好的标志**：第 4 步输出“已安装。……”，指纹与第 2 步一致；约 10 秒后 `clash-killswitch list` 能列出名单（不再提示“开关程序是旧版”）。没有看到“已安装”就说明没装上，从第 1 步重来。
+**装好的标志**：第 4 步输出“已安装。……”，指纹与第 2 步一致；首次安装时下一行是“下一步：……”（照第 5 步做），重装或升级时已设过 Clash 用户，下一行改为“设置已保留……”（第 5 步不用做）；约 10 秒后 `clash-killswitch list` 能列出名单（不再提示“开关程序是旧版”）。没有看到“已安装”就说明没装上，从第 1 步重来。
 
 - `/usr/local/libexec` 不存在时，先运行 `/usr/bin/sudo /bin/mkdir -m 755 /usr/local/libexec`。
 - 安装脚本只从暂存目录复制，装完会删掉暂存目录；重装时守护进程先停再起。设置文件
@@ -297,10 +297,10 @@ exit
 2. 旧版开着时，用新锚点装好规则、打开 pf 并核对规则；
 3. 核对通过后才停掉旧守护进程、清空旧锚点、删除旧文件（旧日志 `/var/log/claude-killswitch.log` 保留）。
 
-- **成功的标志**：第 4 步输出“已安装。……”之后还有一行“已接管 0.1.0 旧版（开关 on，设置文件 copied）并卸掉旧版。”（括号里是实际的开关设定与设置文件处理方式：copied 复制、kept 保留新版、none 旧版没有）。之后 `clash-killswitch status` 应为打开、自检正常，`clash-killswitch list` 的名单与升级前一致。
+- **成功的标志**：第 4 步在“已安装。……”之前有一行“已接管 0.1.0 旧版（开关 on，设置文件 copied）并卸掉旧版。”（括号里是实际的开关设定与设置文件处理方式：copied 复制、kept 保留新版、none 旧版没有）。“已安装”之后一般是“设置已保留……”；旧版没设过 Clash 用户（如设置文件 none）时仍是“下一步：……”，照第 5 步做。之后 `clash-killswitch status` 应为打开、自检正常，`clash-killswitch list` 的名单与升级前一致。
 - **旧版文件不可信时停下**：旧设置文件或旧开关设定文件属主、权限不对（或读不懂）时，输出“接管旧版在第 2 / 3 步失败：legacy settings file … / legacy intent file …”，不接管、旧版照常在拦。用 `sudo /bin/cat` 看过内容后，修正属主权限（`sudo chown root:wheel`、`sudo chmod 644` 设置文件 / `600` 开关设定）或删掉该设置文件，再从第 1 步重装。
 - **失败时**：输出“接管旧版在第 N 步失败……”或“新规则没通过核对……；已撤回，旧版保持运行”，安装脚本以失败退出。新版这边装上的规则、状态和守护进程已撤掉，旧版照常在拦。看明白原因后重新从第 1 步装一次即可，接管会再次以旧版为准。
-- 没装过旧版时输出“没有发现 0.1.0 旧版，无需接管。”，属正常。
+- 没装过旧版时在“已安装”之前输出“没有发现 0.1.0 旧版，无需接管。”，属正常。
 - 上次接管在卸旧版途中出错、旧守护进程已卸掉只剩残留文件时，重装只清残留，不再拿残留的旧状态覆盖新版。
 - 普通用户这边：`pipx uninstall claude-net-guard`、`pipx install agent-net-guard`、`agent-net-guard-setup install-shim`，把 `~/.zshrc` 里的 `~/.local/share/claude-net-guard/bin` 改成 `~/.local/share/agent-net-guard/bin`，新开终端运行 `agent-net-guard-setup install-shim --check`（旧目录仍在 `PATH` 里会报出来），再删掉 `~/.local/share/claude-net-guard` 和 `~/.config/claude-net-guard`。
 

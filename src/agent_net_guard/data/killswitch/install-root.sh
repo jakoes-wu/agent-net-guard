@@ -11,7 +11,8 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; umask 022
 # 做什么：核属主与权限（含解释器链）→ 复制到 /usr/local/libexec/clash-killswitch/ 与 /Library/LaunchDaemons/
 #        → 建断网开关目录 /Library/Application Support/clash-killswitch（root:wheel 755，方案 feature-public-release.md
 #        §5.1 B）→ 加载守护进程 → 删暂存目录。不打开开关（打开是另一步：sudo …/killswitch-root on）。
-# 提示文字中英文各打一行：本脚本不接受参数、也不读设置文件，没法选语言（方案 §5.1 H）。
+# 提示文字中英文各打一行：本脚本不接受参数、也不解析设置文件，没法选语言（方案 §5.1 H）；
+# 收尾只用 grep 看设置文件里有没有 Clash 用户的键，决定要不要打印首次安装的“下一步”。
 # 卸载：sudo /usr/local/libexec/clash-killswitch/killswitch-root uninstall
 set -eu
 
@@ -114,5 +115,15 @@ fi
 /bin/rm -rf "${STAGING}"
 /bin/echo "Installed. Check the hashes: /usr/bin/shasum -a 256 ${DEST}/killswitch-root ${PLIST_DEST}"
 /bin/echo "已安装。核对哈希：/usr/bin/shasum -a 256 ${DEST}/killswitch-root ${PLIST_DEST}"
-/bin/echo "Next: sudo ${DEST}/killswitch-root config set-clash-user <user>, then reload and on"
-/bin/echo "下一步：sudo ${DEST}/killswitch-root config set-clash-user <用户名>，再 reload、on"
+# 重装、从 0.1.0 升级时设置文件里已有 Clash 用户（接管会把旧设置复制过来），开关也按原设定装回，
+# 再提示“下一步：set-clash-user、reload、on”会让人以为还得重做一遍；只有还没设过 Clash 用户时才打印。
+# 看 clash_uid、clash_yaml 两个键：killswitch-root 判 Clash 设置是否有效用的就是它们（clash_config_state），
+# set-clash-user 会同时写入 clash_user、clash_uid、clash_yaml。
+cfg="${CONFIG_DIR}/config.json"
+if [ -f "${cfg}" ] && /usr/bin/grep -q '"clash_uid"' "${cfg}" && /usr/bin/grep -q '"clash_yaml"' "${cfg}"; then
+  /bin/echo "Settings kept (Clash user already set). Check with: clash-killswitch status"
+  /bin/echo "设置已保留（已设过 Clash 用户）。用 clash-killswitch status 确认即可"
+else
+  /bin/echo "Next: sudo ${DEST}/killswitch-root config set-clash-user <user>, then reload and on"
+  /bin/echo "下一步：sudo ${DEST}/killswitch-root config set-clash-user <用户名>，再 reload、on"
+fi
