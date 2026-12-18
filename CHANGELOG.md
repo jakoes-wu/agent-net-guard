@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+### Fixed
+
+- `install-root.sh` no longer prints the first-install steps ("Next: set-clash-user, then reload and on") when the
+  Clash user is already set, as on a reinstall or after taking over 0.1.0; it says the settings were kept instead.
+- Operations manual: it is written for 0.2.0, and the "Adopted the 0.1.0 install" line comes before "Installed",
+  not after it.
+
 ## [0.2.0] - 2026-12-17
 
 The package now guards Codex CLI as well, so it was renamed. Nothing keeps the old names working; see "Upgrading

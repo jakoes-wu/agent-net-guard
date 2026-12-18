@@ -15,7 +15,7 @@ import os
 import sys
 import time
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 STATUS_PATH = "/var/run/clash-killswitch.status"
 ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"

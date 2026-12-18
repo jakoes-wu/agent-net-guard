@@ -4,4 +4,4 @@ guard.py、killswitch_status.py 会被 agent-net-guard-setup install-shim 原样
 直接运行，所以它们各自写一份 __version__，不 import 本模块；发版前由单测核对三处一致。
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

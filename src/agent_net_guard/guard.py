@@ -35,7 +35,7 @@ import time
 import urllib.parse
 
 # 与包的 __init__.__version__ 保持一致（发版检查核对）；这里单独写一份，因为本文件不能 import 包内模块。
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 PREFIX = "[agent-net-guard]"
 LOG_PATH = os.path.expanduser("~/Library/Logs/agent-net-guard.log")
