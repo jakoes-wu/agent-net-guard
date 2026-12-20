@@ -34,6 +34,10 @@ SYS_PY = "/usr/bin/python3"
 # 被测模块在 import 时就按环境变量与 ~/.config/agent-net-guard/lang 定下输出语言；
 # 先固定成英文，免得本机切到中文后，按英文断言的用例失败。
 os.environ["AGENT_NET_GUARD_LANG"] = "en"
+# 程序名单同理：兜底指向一个不存在、也不会被创建的路径，任何用例都不读写本机真实的 ~/.config/agent-net-guard/programs。
+# 每个 TmpCase 用例在 setUp 里再换成自己临时目录下的路径（方案 feature-program-table.md §8，D35）。
+os.environ["AGENT_NET_GUARD_PROGRAMS"] = os.path.join(tempfile.gettempdir(),
+                                                      "ang-test-none-{}".format(os.urandom(6).hex()), "programs")
 sys.path.insert(0, os.path.join(ROOT, "src"))
 from agent_net_guard import setup_cmd  # noqa: E402
 
@@ -90,6 +94,13 @@ def capture(func, *args, **kw):
 class TmpCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ncg-test.")
+        # 每个用例一份起初不存在的名单路径，用例之间互不影响；两个看门狗模块实例的名单缓存都清掉。
+        self.programs_path = os.path.join(self.tmp, "cfg", "programs")
+        env = mock.patch.dict(os.environ, {"AGENT_NET_GUARD_PROGRAMS": self.programs_path})
+        env.start()
+        self.addCleanup(env.stop)
+        for mod in (guard, setup_cmd.guard):
+            mod._programs_cache = None
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -311,10 +322,12 @@ class P6InstallShim(TmpCase):
         self.assertEqual(len(baks), 2, names)
         link_bak = [n for n in baks if n.startswith("agent-net-guard.bak.")][0]
         self.assertTrue(os.path.islink(os.path.join(target, link_bak)))   # 软链原样备份，不跟随
-        for name, rel in [(p, setup_cmd.WRAPPER_SRC) for p in setup_cmd.PROGRAMS] + list(setup_cmd.SHIM_FILES):
+        wrappers = [(p, setup_cmd.WRAPPER_SRC, 0o755) for p in ("claude", "codex", "agy")]
+        for name, rel, mode in list(setup_cmd.SHIM_FILES) + wrappers:
             dest = os.path.join(target, name)
             self.assertEqual(setup_cmd.sha256(dest), setup_cmd.sha256(os.path.join(PKG, rel)))
-            self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), mode, name)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(target, "programs.default")).st_mode), 0o644)
         # 重装同样内容：不再产生备份
         self.run_setup("install-shim", "--dir", target)
         self.assertEqual(len([n for n in os.listdir(target) if ".bak." in n]), 2)
@@ -368,6 +381,160 @@ class P6InstallShim(TmpCase):
         self.assertIn("install-root.sh", out)
 
 
+class P6ProgramList(TmpCase):
+    """受守护程序名单（方案 feature-program-table.md §8 第 1～4 条）。"""
+
+    def run_setup(self, *args, path=None):
+        env = {"PATH": path} if path is not None else {}
+        with mock.patch.dict(os.environ, env):
+            return capture(setup_cmd.main, list(args))
+
+    def user_file(self, text):
+        os.makedirs(os.path.dirname(self.programs_path), exist_ok=True)
+        with open(self.programs_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_default_list(self):
+        progs, skipped = guard.parse_programs(os.path.join(PKG, "data", "programs.default"))
+        self.assertEqual(list(progs.items()), [("claude", "claude --resume"), ("codex", "codex resume --last"),
+                                               ("agy", "agy -c")])
+        self.assertEqual(skipped, [])
+
+    def test_user_file_wins(self):
+        self.user_file("# c\n\nfoo foo --resume\nbar\n")
+        progs, skipped, source, used = guard.load_programs()
+        self.assertEqual((progs, source, used), ({"foo": "foo --resume", "bar": "bar"}, "user", self.programs_path))
+
+    def test_skipped_lines(self):
+        long_resume = "x " * guard.RESUME_MAX_LEN
+        self.user_file("bad*name\n../x\nAgent-Net-Guard\nClaude\nagent-net-guard\nprograms.default\nroute\nps\n"
+                       "ok\nok again\nclaude.bak.1\nesc \x1b[2J\nlong " + long_resume + "\n")
+        progs, skipped, source, _ = guard.load_programs()
+        self.assertEqual(source, "user")
+        self.assertEqual(progs, {"ok": "ok"})
+        reasons = dict(skipped)
+        self.assertEqual([reasons[n] for n in (1, 2, 3, 4)], ["bad_name"] * 4)
+        self.assertEqual([reasons[n] for n in (5, 6, 7, 8)], ["reserved"] * 4)
+        self.assertEqual(reasons[10], "duplicate")
+        self.assertEqual(reasons[11], "reserved")    # 会撞上 install-shim 的备份文件名
+        self.assertEqual(reasons[12], "bad_resume")
+        self.assertEqual(reasons[13], "bad_resume")
+
+    def test_fallback_to_default(self):
+        cases = {"missing": None, "not utf-8": b"\xff\xfe claude\n", "only invalid": b"Bad\n# x\n"}
+        for label, data in cases.items():
+            with self.subTest(label):
+                if os.path.lexists(self.programs_path):
+                    os.unlink(self.programs_path)
+                if data is not None:
+                    os.makedirs(os.path.dirname(self.programs_path), exist_ok=True)
+                    with open(self.programs_path, "wb") as fh:
+                        fh.write(data)
+                progs, _, source, used = guard.load_programs()
+                self.assertEqual(source, "default")
+                self.assertIn("agy", progs)
+                self.assertTrue(used.endswith("programs.default"))
+        os.unlink(self.programs_path)
+        os.makedirs(self.programs_path)   # 目录
+        self.assertEqual(guard.load_programs()[2], "default")
+
+    def test_fifo_does_not_block(self):
+        os.makedirs(os.path.dirname(self.programs_path), exist_ok=True)
+        os.mkfifo(self.programs_path)
+        import time as _time
+        start = _time.monotonic()
+        self.assertEqual(guard.load_programs()[2], "default")
+        self.assertLess(_time.monotonic() - start, 1.0)
+
+    def test_none_and_never_raises(self):
+        with mock.patch.object(guard, "default_programs_paths", lambda: [os.path.join(self.tmp, "nope")]):
+            self.assertEqual(guard.load_programs(), ({}, [], "none", None))
+        for target in ("open", "fstat"):
+            with self.subTest(target), mock.patch.object(guard.os, target, side_effect=RuntimeError("boom")):
+                self.assertEqual(guard.load_programs(os.path.join(PKG, "data", "programs.default"))[2], "none")
+
+    def test_check_refuses_unknown(self):
+        log = os.path.join(self.tmp, "g.log")
+        with mock.patch.object(guard, "LOG_PATH", log), \
+                mock.patch.object(guard, "cmd_check", side_effect=AssertionError("must not reach")):
+            rc, _, err = capture(guard.main, ["check", "--prog", "nosuch"])
+        self.assertEqual(rc, 2)
+        self.assertIn("nosuch is not a guarded program", err)
+        self.assertIn("using the default list", err)    # 用户名单不存在 → 退回默认名单并提示
+        with open(log, encoding="utf-8") as fh:
+            line = fh.read()
+        self.assertIn("event=refuse", line)
+        self.assertIn("prog=nosuch", line)
+        self.assertIn("unknown_prog", line)
+        # 手工传的怪名字不能在日志里伪造出新的一行
+        with mock.patch.object(guard, "LOG_PATH", log):
+            self.assertEqual(capture(guard.main, ["check", "--prog", "x\nevent=fake"])[0], 2)
+        with open(log, encoding="utf-8") as fh:
+            self.assertFalse(any(l.startswith("event=fake") for l in fh.read().splitlines()))
+
+    def test_check_known_and_without_prog(self):
+        with mock.patch.object(guard, "cmd_check", return_value=0) as cc:
+            self.assertEqual(capture(guard.main, ["check", "--prog", "agy"])[0], 0)
+            self.assertEqual(cc.call_count, 1)
+        guard._programs_cache = None
+        with mock.patch.object(guard, "cmd_check", return_value=0) as cc, \
+                mock.patch.object(guard, "load_programs", side_effect=AssertionError("must not read")):
+            self.assertEqual(capture(guard.main, ["check"])[0], 0)
+            self.assertEqual(cc.call_count, 1)
+
+    def test_watch_ignores_list(self):
+        self.user_file("foo\n")
+        with mock.patch.object(guard, "cmd_watch", return_value=0) as cw:
+            rc, _, _ = capture(guard.main, ["watch", "--prog", "nosuch", "--root", "999999"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(cw.call_count, 1)
+
+    def test_resume_text(self):
+        with mock.patch.object(guard, "PROG", "agy"):
+            self.assertIn("agy -c", guard.msg("killed_session", "en", conn="x"))
+        with mock.patch.object(guard, "PROG", ""):
+            self.assertIn("the program was not started", guard.msg("refuse_head", "en"))
+            self.assertIn("已拒绝启动 程序", guard.msg("refuse_head", "zh"))
+
+    def test_install_creates_and_keeps_user_file(self):
+        target = os.path.join(self.tmp, "bin")
+        rc, out, _ = self.run_setup("install-shim", "--dir", target)
+        self.assertEqual(rc, 0)
+        self.assertIn("created the program list", out)
+        self.assertEqual(setup_cmd.sha256(self.programs_path),
+                         setup_cmd.sha256(os.path.join(PKG, "data", "programs.default")))
+        for name in ("claude", "codex", "agy", "agent-net-guard", "clash-killswitch", "programs.default"):
+            self.assertTrue(os.path.isfile(os.path.join(target, name)), name)
+        # 已存在不覆盖；只装名单里的
+        self.user_file("claude\nfoo\nagent-net-guard\nroute\n")
+        target2 = os.path.join(self.tmp, "bin2")
+        rc, out, err = self.run_setup("install-shim", "--dir", target2)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("created the program list", out)
+        with open(self.programs_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "claude\nfoo\nagent-net-guard\nroute\n")
+        self.assertEqual(sorted(n for n in os.listdir(target2)),
+                         ["agent-net-guard", "clash-killswitch", "claude", "foo", "programs.default"])
+        self.assertEqual(setup_cmd.sha256(os.path.join(target2, "agent-net-guard")),
+                         setup_cmd.sha256(os.path.join(PKG, "guard.py")))
+        self.assertIn("line 3 ignored", err)
+        self.assertIn("line 4 ignored", err)
+        rc, _, err = self.run_setup("install-shim", "--dir", target2, "--programs", "nosuch")
+        self.assertEqual(rc, 2)
+        self.assertIn("claude, foo", err)
+
+    def test_check_needs_user_file(self):
+        target = os.path.join(self.tmp, "bin")
+        self.run_setup("install-shim", "--dir", target)
+        rc, _, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
+        self.assertEqual(rc, 0)
+        os.unlink(self.programs_path)
+        rc, out, _ = self.run_setup("install-shim", "--dir", target, "--check", path=target + ":/usr/bin:/bin")
+        self.assertEqual(rc, 1)
+        self.assertIn("missing; run agent-net-guard-setup install-shim", out)
+        self.assertFalse(os.path.lexists(self.programs_path))   # --check 不生成
+
+
 @unittest.skipUnless(os.path.exists(SYS_PY), "没有 /usr/bin/python3")
 class P6bStandaloneCopies(TmpCase):
     def test_copies_run_without_package(self):
@@ -383,6 +550,18 @@ class P6bStandaloneCopies(TmpCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot reach the Clash controller", r.stderr.decode())
+        # DIR 里的副本 + 没有用户名单：退回 DIR 里的 programs.default（来源不是 none），照常往下检查
+        env_list = dict(env, AGENT_NET_GUARD_PROGRAMS=os.path.join(self.tmp, "no-such-dir", "programs"))
+        r = subprocess.run([SYS_PY, os.path.join(target, "agent-net-guard"), "check", "--prog", "claude"],
+                           env=env_list, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("using the default list " + os.path.join(target, "programs.default"), r.stderr.decode())
+        self.assertIn("cannot reach the Clash controller", r.stderr.decode())
+        os.unlink(os.path.join(target, "programs.default"))
+        r = subprocess.run([SYS_PY, os.path.join(target, "agent-net-guard"), "check", "--prog", "claude"],
+                           env=env_list, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("claude is not a guarded program", r.stderr.decode())
         r = subprocess.run([SYS_PY, os.path.join(target, "clash-killswitch"), "-h"], env=env, cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -791,13 +970,16 @@ class WatchLoop(TmpCase):
         self.assertTrue(sent and all(isinstance(t, str) for t in sent))
 
 
-# ———————————————————————— R3 包装脚本：claude / codex、嵌套与 Codex HUD ————————————————————————
+# ———————————————————————— R3 包装脚本：按名单的各程序、嵌套与 Codex HUD ————————————————————————
 
 FAKE_GUARD = """#!/usr/bin/python3
 import os, sys
 with open(os.environ["T_RECORD"], "a") as fh:
     fh.write(" ".join(sys.argv[1:]) + "\\n")
 if sys.argv[1] == "check":
+    # 仿真看门狗：--prog 不在名单（T_KNOWN）里就退出 2
+    if sys.argv[3] not in os.environ.get("T_KNOWN", "claude,codex,agy").split(","):
+        sys.exit(2)
     sys.exit(0 if os.environ.get("T_COMPLIANT") == "1" else 1)
 """
 
@@ -809,7 +991,7 @@ class R3Wrapper(TmpCase):
         super().setUp()
         self.wbin = os.path.realpath(os.path.join(self.tmp, "wbin"))
         os.makedirs(self.wbin)
-        for name in ("claude", "codex", "gemini"):
+        for name in ("claude", "codex", "agy", "gemini"):
             shutil.copy(os.path.join(PKG, "data", "agent-shim"), os.path.join(self.wbin, name))
             os.chmod(os.path.join(self.wbin, name), 0o755)
         self.write("wbin/agent-net-guard", FAKE_GUARD, 0o755)
@@ -823,8 +1005,10 @@ class R3Wrapper(TmpCase):
         # 慢机器（CI）上假看门狗还没写记录就被结束，calls 里会缺 watch。只在已起看门狗（变量已设）时等。
         wait = ('if [ -n "${{AGENT_NET_GUARD_ACTIVE:-}}" ]; then i=0; while [ $i -lt 30 ]; do '
                 '/usr/bin/grep -q "^watch " "{r}" 2>/dev/null && break; /bin/sleep 0.1; i=$((i+1)); done; fi\n')
-        for name, rc in (("claude", 7), ("codex", 9)):
-            self.write("real/" + name, "#!/bin/sh\necho REAL-{n} \"$@\"\n".format(n=name)
+        # 设了 T_CALL 时，假程序再经 PATH 调用它（用来造“外层包装 → 程序 → 内层包装”的嵌套）
+        call = 'if [ -n "${T_CALL:-}" ]; then "$T_CALL" --inner; fi\n'
+        for name, rc in (("claude", 7), ("codex", 9), ("agy", 11), ("gemini", 13)):
+            self.write("real/" + name, "#!/bin/sh\necho REAL-{n} \"$@\"\n".format(n=name) + call
                        + wait.format(r=os.path.join(self.tmp, "record")) + "exit {rc}\n".format(rc=rc), 0o755)
 
     @staticmethod
@@ -832,13 +1016,13 @@ class R3Wrapper(TmpCase):
         with open(path, encoding="utf-8") as fh:
             return fh.read()
 
-    def run_wrapper(self, name, compliant=True, extra_env=None, hud=True):
+    def run_wrapper(self, name, compliant=True, extra_env=None, hud=True, script=None):
         path = [self.wbin] + ([os.path.join(self.tmp, "hud")] if hud else []) + [os.path.join(self.tmp, "real"),
                                                                                   "/usr/bin", "/bin"]
         env = {"PATH": ":".join(path), "HOME": self.tmp, "T_RECORD": self.record,
                "T_COMPLIANT": "1" if compliant else "0", "AGENT_NET_GUARD_LANG": "en"}
         env.update(extra_env or {})
-        r = subprocess.run(["/bin/sh", os.path.join(self.wbin, name), "--x"], env=env, stdout=subprocess.PIPE,
+        r = subprocess.run(["/bin/sh", script or os.path.join(self.wbin, name), "--x"], env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=20)
         calls = self.slurp(self.record).splitlines() if os.path.exists(self.record) else []
         return r, calls
@@ -856,10 +1040,47 @@ class R3Wrapper(TmpCase):
         self.assertEqual(calls, ["check --prog codex"])
         self.assertNotIn(b"REAL", r.stdout)
 
+    def test_agy(self):
+        r, calls = self.run_wrapper("agy", hud=False)
+        self.assertEqual(r.returncode, 11)
+        self.assertEqual(calls[0], "check --prog agy")
+        self.assertTrue(calls[1].startswith("watch --prog agy --root "))
+
     def test_other_name(self):
+        # 不在名单里的名字：包装脚本不自己拦，交给 check 拒绝（75），真程序不运行
         r, calls = self.run_wrapper("gemini")
-        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.returncode, 75)
+        self.assertEqual(calls, ["check --prog gemini"])
+        self.assertNotIn(b"REAL", r.stdout)
+        # PATH 里没有同名真程序：在找真程序那步就退出 127，不走 check
+        os.unlink(os.path.join(self.tmp, "real", "gemini"))
+        os.unlink(self.record)
+        r, calls = self.run_wrapper("gemini")
+        self.assertEqual(r.returncode, 127)
         self.assertEqual(calls, [])
+
+    def test_nested_other_name(self):
+        # 外层 claude 包装 → 真 claude → 内层 agy 包装：内层认出祖先是同一份包装，只检查一次、只起一个看门狗
+        r, calls = self.run_wrapper("claude", hud=False, extra_env={"T_CALL": "agy"})
+        self.assertEqual(r.returncode, 7, r.stderr)
+        self.assertIn(b"REAL-agy --inner", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["check", "watch"])
+        self.assertTrue(all("--prog claude" in c for c in calls), calls)
+        # 反过来，外层是 agy（祖先路径是 wbin/agy，只有按内容认才认得出）
+        os.unlink(self.record)
+        r, calls = self.run_wrapper("agy", hud=False, extra_env={"T_CALL": "claude"})
+        self.assertEqual(r.returncode, 11, r.stderr)
+        self.assertIn(b"REAL-claude --inner", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["check", "watch"])
+        self.assertTrue(all("--prog agy" in c for c in calls), calls)
+
+    def test_ancestor_with_other_content_not_nested(self):
+        # 祖先命令行里虽有本目录下的路径，但那个文件内容不同：不算嵌套，内层照常检查
+        self.write("wbin/other", "#!/bin/sh\nAGENT_NET_GUARD_ACTIVE=$$ /bin/sh {w}/agy \"$@\"\nexit $?\n".format(
+            w=self.wbin), 0o755)
+        r, calls = self.run_wrapper("agy", hud=False, script=os.path.join(self.wbin, "other"))
+        self.assertEqual(r.returncode, 11, r.stderr)
+        self.assertEqual(calls[0], "check --prog agy")
 
     def test_hud_loop_goes_through_once(self):
         # 包装 → HUD → 包装（嵌套，外层是活着的祖先）→ 跳过 HUD → 真 codex；只检查一次、只起一个看门狗

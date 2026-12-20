@@ -6,7 +6,7 @@
 
 ## 1. 先记住三件事
 
-- **改动都要 sudo 密码**：开、关、刷新名单、改额外名单都要用户本人输入 sudo 密码；AI 工具会话（claude、codex）只能看状态，关不掉开关。
+- **改动都要 sudo 密码**：开、关、刷新名单、改额外名单都要用户本人输入 sudo 密码；AI 工具会话（受守护的程序，如 claude、codex、agy）只能看状态，关不掉开关。
 - **在干净的终端里输 sudo**：建议先输入 `/bin/zsh -f`，再输 sudo 命令（不加载 `~/.zshrc`，AI 工具会话改不到这个环境，也截不到密码）。
 - **开关状态重启后保持**：开着重启，开机后在登录前就会装回（2026-12-12 实测，内核启动后 29 秒）；关着重启，开机后仍是关的。
 
@@ -35,7 +35,7 @@ KS=/usr/local/libexec/clash-killswitch/killswitch-root
 | 应急清空规则 | `sudo pfctl -a com.apple/clash-killswitch -F all` | 是 |
 | 查看设置 | `sudo $KS config show` | 是 |
 | 指定 Clash 用户 | `sudo $KS config set-clash-user <用户名>` | 是 |
-| 允许 claude、codex 直连自有服务器 | `sudo $KS config own-server add <IP>`（或 `remove`） | 是 |
+| 允许受守护的程序直连自有服务器 | `sudo $KS config own-server add <IP>`（或 `remove`） | 是 |
 | 卸载 | `sudo $KS uninstall` | 是 |
 | 帮助 | `$KS -h`、`clash-killswitch -h` | 否 |
 
@@ -274,7 +274,7 @@ done
 ```sh
 KS=/usr/local/libexec/clash-killswitch/killswitch-root
 /usr/bin/sudo $KS config set-clash-user <你的用户名>
-/usr/bin/sudo $KS config own-server add <IP>      # 可选：允许 claude、codex 直连的自有服务器，该地址还须在 Clash 的 route-exclude-address 里
+/usr/bin/sudo $KS config own-server add <IP>      # 可选：允许受守护的程序直连的自有服务器，该地址还须在 Clash 的 route-exclude-address 里
 /usr/bin/sudo $KS reload                          # 核对名单后输入 yes
 /usr/bin/sudo $KS on
 exit

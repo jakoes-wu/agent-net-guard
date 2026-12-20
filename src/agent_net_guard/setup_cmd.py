@@ -2,8 +2,9 @@
 
 前置条件：macOS；由 pipx / pip 安装后的入口调用（普通用户，不需要 sudo）。
 职责边界（方案 docs/feature/feature-public-release.md §5.1 C、D、H）：
-  - install-shim：把包里的 data/agent-shim 复制成 claude、codex（--programs 可选其一），guard.py、killswitch_status.py
-    分别复制成 agent-net-guard、clash-killswitch（755）。复制而不是链接：DIR 里的副本由系统自带的 /usr/bin/python3 直接运行，
+  - install-shim：用户名单 ~/.config/agent-net-guard/programs 不存在时用包里的默认名单生成；把默认名单复制成 DIR 里的
+    programs.default（644），guard.py、killswitch_status.py 分别复制成 agent-net-guard、clash-killswitch（755），
+    再把 data/agent-shim 按名单复制成各程序名（755，--programs 可选其中几个）。复制而不是链接：DIR 里的副本由系统自带的 /usr/bin/python3 直接运行，
     pipx 所用的 Python 被升级或清理时闸门不受影响。本命令自己不会被复制进 DIR，所以不会被 DIR 里的副本遮住。
   - killswitch-files：把三个 root 文件复制到 --out 目录，打印 sha256 与后续 sudo 步骤；本命令不调 sudo。
   - lang：显示或设置用户侧输出语言（~/.config/agent-net-guard/lang）。root 程序的语言另用
@@ -20,6 +21,7 @@ import sys
 import time
 
 from . import __version__
+from . import guard
 
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SHIM_DIR = os.path.expanduser("~/.local/share/agent-net-guard/bin")
@@ -28,22 +30,25 @@ LANG_FILE = os.path.expanduser("~/.config/agent-net-guard/lang")
 ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
 STAGING = "/usr/local/libexec/clash-killswitch.staging"
 
-# DIR 里的文件名 → 包内来源（相对 PKG_DIR）。来源取包目录，不经 PATH 查找。
-# 包装脚本是同一份文件，按装成的名字（claude / codex）区分守护对象（方案 feature-agent-rename.md §5.1 B、D）。
+# DIR 里的文件名 → 包内来源（相对 PKG_DIR）、权限。来源取包目录，不经 PATH 查找。
+# 包装脚本是同一份文件，按装成的名字区分守护对象；装哪些名字取自用户名单（方案 feature-program-table.md §5.1 C）。
 WRAPPER_SRC = "data/agent-shim"
-PROGRAMS = ("claude", "codex")
+DEFAULT_PROGRAMS_SRC = "data/" + guard.DEFAULT_PROGRAMS_NAME
+# 顺序有意义，不要调换：升级时新开的会话随时可能用到这些文件。先放默认名单，新看门狗上位时它已在；
+# 看门狗排在各包装之前，新包装上位时新看门狗已在（各包装在 cmd_install_shim 里排在这三项之后）。
 SHIM_FILES = (
-    ("agent-net-guard", "guard.py"),
-    ("clash-killswitch", "killswitch_status.py"),
+    (guard.DEFAULT_PROGRAMS_NAME, DEFAULT_PROGRAMS_SRC, 0o644),
+    ("agent-net-guard", "guard.py", 0o755),
+    ("clash-killswitch", "killswitch_status.py", 0o755),
 )
 # 0.1.0（claude-net-guard）的缺省包装目录：仍在 PATH 里时，旧包装脚本会排在前面接管 claude，codex 不受管。
 LEGACY_SHIM_DIR = os.path.expanduser("~/.local/share/claude-net-guard/bin")
 KILLSWITCH_FILES = ("killswitch-root", "install-root.sh", "io.github.jakoes-wu.clash-killswitch.plist")
 
 MSGS = {
-    "desc": ("Set up agent-net-guard: install the claude / codex wrappers, export the killswitch files, choose the "
-             "language.",
-             "agent-net-guard 安装工具：装 claude / codex 包装脚本、导出断网开关文件、选择输出语言。"),
+    "desc": ("Set up agent-net-guard: install the wrappers for the guarded programs, export the killswitch files, "
+             "choose the language.",
+             "agent-net-guard 安装工具：装受守护程序的包装脚本、导出断网开关文件、选择输出语言。"),
     "epilog": ("Examples:\n"
                "  agent-net-guard-setup install-shim                 # into ~/.local/share/agent-net-guard/bin\n"
                "  agent-net-guard-setup install-shim --dir ~/bin\n"
@@ -60,11 +65,25 @@ MSGS = {
                "  agent-net-guard-setup killswitch-files --out ~/ks  # 然后照打印的 sudo 步骤安装\n"
                "  agent-net-guard-setup lang zh                      # 中文输出；lang en 改回英文\n"
                "  agent-net-guard-setup lang                         # 显示当前语言"),
-    "help_shim": ("copy the claude / codex wrappers and the two guard scripts into DIR",
-                  "把 claude / codex 包装脚本和两个闸门脚本复制到 DIR"),
-    "help_programs": ("comma-separated programs to wrap (default claude,codex)",
-                      "要包装的程序，逗号分隔（默认 claude,codex）"),
-    "bad_programs": ("--programs only accepts claude and codex: {v}", "--programs 只接受 claude、codex：{v}"),
+    "help_shim": ("copy the wrappers for the guarded programs, the default program list and the two guard scripts "
+                  "into DIR; create ~/.config/agent-net-guard/programs if it is missing",
+                  "把受守护程序的包装脚本、默认名单和两个闸门脚本复制到 DIR；~/.config/agent-net-guard/programs "
+                  "不存在时生成它"),
+    "help_programs": ("comma-separated programs to wrap (default: every program in ~/.config/agent-net-guard/programs)",
+                      "要包装的程序，逗号分隔（默认：~/.config/agent-net-guard/programs 里的全部程序）"),
+    "bad_programs": ("--programs only accepts: {known}: {v}", "--programs 只接受：{known}：{v}"),
+    "programs_empty": ("no program to wrap: {path} and the default list have no valid entry",
+                       "没有可包装的程序：{path} 和默认名单里都没有有效项"),
+    "programs_created": ("created the program list {path}", "已生成程序名单 {path}"),
+    "programs_skipped": ("{path} line {n} ignored: {reason}", "{path} 第 {n} 行已忽略：{reason}"),
+    "programs_missing": ("{path}: missing; run agent-net-guard-setup install-shim to create it",
+                         "{path}：不存在；运行 agent-net-guard-setup install-shim 生成"),
+    "reason.bad_name": ("not a valid name (lowercase letters, digits, . _ - only)",
+                        "名字不合法（只能用小写字母、数字和 . _ -）"),
+    "reason.reserved": ("reserved name (a guard file, a system command, or a backup / temporary file name)",
+                        "保留名字（闸门自己的文件、系统命令，或备份 / 临时文件名）"),
+    "reason.duplicate": ("listed twice", "重复"),
+    "reason.bad_resume": ("the resume command is too long or has control characters", "续接命令过长或含控制字符"),
     "help_dir": ("target directory (default {d})", "目标目录（默认 {d}）"),
     "help_check": ("only compare DIR with the package (sha256); exit 1 if they differ",
                    "只按 sha256 比对 DIR 与包里的文件，不一致退出 1"),
@@ -74,9 +93,9 @@ MSGS = {
     "help_lang": ("show or set the output language (en / zh)", "显示或设置输出语言（en / zh）"),
     "backup": ("backed up {path} -> {bak}", "已备份 {path} -> {bak}"),
     "installed": ("installed {path}", "已安装 {path}"),
-    "path_hint": ("Put {d} first on PATH, before the directories of the real claude / codex, for example in ~/.zshrc:\n"
+    "path_hint": ("Put {d} first on PATH, before the directories of the real programs, for example in ~/.zshrc:\n"
                   "  export PATH=\"{d}:$PATH\"\nThen open a new terminal and run: agent-net-guard-setup install-shim --check",
-                  "请把 {d} 放到 PATH 最前、排在真正 claude / codex 所在目录之前，例如在 ~/.zshrc 里加：\n"
+                  "请把 {d} 放到 PATH 最前、排在真正程序所在目录之前，例如在 ~/.zshrc 里加：\n"
                   "  export PATH=\"{d}:$PATH\"\n然后新开终端，运行 agent-net-guard-setup install-shim --check 核对"),
     "check_ok": ("{path}: up to date", "{path}：已是最新"),
     "check_missing": ("{path}: missing", "{path}：不存在"),
@@ -125,8 +144,9 @@ MSGS = {
     "lang_src_env": ("environment variable {var}", "环境变量 {var}"),
     "lang_src_file": ("file {path}", "文件 {path}"),
     "lang_src_default": ("default", "默认"),
-    "lang_set": ("Language set to {lang} ({path}). Running watchdogs keep their language until the next claude / codex session.",
-                 "语言已设为 {lang}（{path}）。运行中的看门狗要到下一个 claude / codex 会话才换语言。"),
+    "lang_set": ("Language set to {lang} ({path}). Running watchdogs keep their language until the next session of "
+                 "the guarded program.",
+                 "语言已设为 {lang}（{path}）。运行中的看门狗要到受守护程序的下一个会话才换语言。"),
     "lang_env_wins": ("Note: {var}={value} is set in this shell and takes precedence.",
                       "注意：当前终端设了 {var}={value}，它优先于文件。"),
     "error": ("agent-net-guard-setup: {err}", "agent-net-guard-setup：{err}"),
@@ -213,24 +233,66 @@ def _first_on_path(name):
     return None
 
 
-def _parse_programs(value):
-    progs = [p.strip() for p in (value or "").split(",") if p.strip()]
-    if not progs or any(p not in PROGRAMS for p in progs):
+def _parse_programs(value, known):
+    """--programs 的取值：None 表示名单全部；否则逗号分隔、每个都要在名单里。不合规抛 ValueError。"""
+    if value is None:
+        progs = list(known)
+    else:
+        progs = [p.strip() for p in value.split(",") if p.strip()]
+    if not progs or any(p not in known for p in progs):
         raise ValueError(value)
     return list(dict.fromkeys(progs))
 
 
+def _ensure_user_programs():
+    """用户名单不存在时用包里的默认名单生成（写临时名再改名）；已存在一律不动，不覆盖用户改过的。返回是否新生成。"""
+    path = guard.programs_file()
+    if os.path.lexists(path):
+        return False
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = "{}.tmp.{}".format(path, os.getpid())
+    try:
+        shutil.copyfile(os.path.join(PKG_DIR, DEFAULT_PROGRAMS_SRC), tmp)
+        os.chmod(tmp, 0o644)
+        os.rename(tmp, path)
+    except OSError:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+    return True
+
+
+def _report_programs(path, skipped, source, used):
+    """名单里被跳过的行、退回默认名单，都打到 stderr 让用户看见；不影响退出码。"""
+    for lineno, reason in skipped:
+        print(msg("programs_skipped", path=path, n=lineno, reason=msg("reason." + reason)), file=sys.stderr)
+    if source == "default":
+        print(guard.msg("programs_fallback", lang=LANG, path=path, default=used), file=sys.stderr)
+
+
 def cmd_install_shim(args):
     target = os.path.abspath(os.path.expanduser(args.dir))
+    user_file = guard.programs_file()
+    if not args.check and _ensure_user_programs():
+        print(msg("programs_created", path=user_file))
+    known, skipped, source, used = guard.load_programs(user_file)
+    _report_programs(user_file, skipped, source, used)
     try:
-        progs = _parse_programs(args.programs)
+        progs = _parse_programs(args.programs, known)
     except ValueError:
-        print(msg("bad_programs", v=args.programs), file=sys.stderr)
+        if not known:
+            print(msg("programs_empty", path=user_file), file=sys.stderr)
+        else:
+            print(msg("bad_programs", known=", ".join(known), v=args.programs), file=sys.stderr)
         return 2
-    files = [(p, WRAPPER_SRC) for p in progs] + list(SHIM_FILES)
+    # 包装排在 SHIM_FILES 之后，理由见 SHIM_FILES 的注释。
+    files = list(SHIM_FILES) + [(p, WRAPPER_SRC, 0o755) for p in progs]
     if args.check:
         bad = False
-        for name, rel in files:
+        if not os.path.lexists(user_file):
+            print(msg("programs_missing", path=user_file))
+            bad = True
+        for name, rel, _mode in files:
             dest = os.path.join(target, name)
             if not os.path.isfile(dest):
                 print(msg("check_missing", path=dest))
@@ -255,9 +317,9 @@ def cmd_install_shim(args):
             return 1
         return 0
     os.makedirs(target, exist_ok=True)
-    for name, rel in files:
+    for name, rel, mode in files:
         dest = os.path.join(target, name)
-        bak = _install_file(os.path.join(PKG_DIR, rel), dest, 0o755)
+        bak = _install_file(os.path.join(PKG_DIR, rel), dest, mode)
         if bak:
             print(msg("backup", path=dest, bak=bak))
         print(msg("installed", path=dest))
@@ -309,7 +371,8 @@ def main(argv=None):
     p = sub.add_parser("install-shim", help=msg("help_shim"))
     p.add_argument("--dir", default=DEFAULT_SHIM_DIR, help=msg("help_dir", d=DEFAULT_SHIM_DIR))
     p.add_argument("--check", action="store_true", help=msg("help_check"))
-    p.add_argument("--programs", default=",".join(PROGRAMS), help=msg("help_programs"))
+    # 默认 None = 名单全部：名单来自文件，不能在这里算死。
+    p.add_argument("--programs", default=None, help=msg("help_programs"))
     p = sub.add_parser("killswitch-files", help=msg("help_ks"))
     p.add_argument("--out", required=True, help=msg("help_out"))
     p = sub.add_parser("lang", help=msg("help_lang"))

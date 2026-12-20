@@ -1,0 +1,5 @@
+# agent-net-guard: programs to guard, one per line: <name> [command to resume the last conversation]
+# agent-net-guard 受守护的程序，每行一个：<名字> [接着上次对话的命令]
+claude claude --resume
+codex codex resume --last
+agy agy -c

@@ -1,8 +1,9 @@
 # agent-net-guard 项目说明
 
-- **改坏了会让 claude、codex 起不来**：包装脚本报错或看门狗误判，所有经包装脚本启动的 claude、codex 都会被拒绝启动或
+- **改坏了会让受守护的程序起不来**：包装脚本报错或看门狗误判，所有经包装脚本启动的程序（名单见
+  `~/.config/agent-net-guard/programs`，默认 claude、codex、agy）都会被拒绝启动或
   被暂停。应急用 `AGENT_NET_GUARD=off claude ...`。改动先在工作树里测好，装到本机用 `agent-net-guard-setup install-shim`。
-- **运行环境**：`data/agent-shim`（装成 claude、codex 两个名字）是 POSIX `sh`，外部命令一律写绝对路径；`guard.py` 与 `killswitch_status.py` 被复制出去后用 macOS 自带
+- **运行环境**：`data/agent-shim`（按程序名单装成多个名字）是 POSIX `sh`，外部命令一律写绝对路径；`guard.py` 与 `killswitch_status.py` 被复制出去后用 macOS 自带
   `/usr/bin/python3`（3.9）运行，root 程序 `data/killswitch/killswitch-root` 用命令行工具里的
   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` 运行；都只用标准库、不 import 包内模块，不引入第三方依赖。
 - **中英文**：面向用户的文字一律进各文件的 `MSGS` 表（英文、中文各一份），日志保持英文；状态文件里存代码，显示时再翻译。

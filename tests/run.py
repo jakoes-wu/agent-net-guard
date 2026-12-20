@@ -32,7 +32,7 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKECTL = os.path.join(REPO, "tests", "fakectl.py")
-BIN = None   # main() 里用 install-shim 搭好的临时目录（claude、codex、agent-net-guard、clash-killswitch）
+BIN = None   # main() 里用 install-shim 搭好的临时目录（名单里的各包装、agent-net-guard、clash-killswitch、programs.default）
 REAL_SOCK = "/var/run/clash-verge-service/users/{}/verge-mihomo.sock".format(os.getuid())
 INTERVAL = "0.3"
 
@@ -814,7 +814,7 @@ def install_shim(target):
     sys.path.insert(0, os.path.join(REPO, "src"))
     from agent_net_guard import setup_cmd
     with contextlib.redirect_stdout(io.StringIO()):
-        rc = setup_cmd.main(["install-shim", "--dir", target])
+        rc = setup_cmd.main(["install-shim", "--dir", target, "--programs", "claude,codex,agy"])
     if rc != 0:
         raise SystemExit("install-shim failed rc={}".format(rc))
 
@@ -831,6 +831,11 @@ def main():
         parser.error("--skip 只认 {}".format(",".join(SKIPPABLE)))
     skip_funcs = {SKIPPABLE[x] for x in skip}
     env = Env(args.keep)
+    # 程序名单放临时目录：进程内的 install_shim 在这里生成名单，看门狗子进程经 env.env 继承同一路径，
+    # 不读写本机真实的 ~/.config/agent-net-guard/programs。不改 HOME：t_* 要读真实日志文件。
+    programs = os.path.join(env.dir, "cfg", "programs")
+    os.environ["AGENT_NET_GUARD_PROGRAMS"] = programs
+    env.env["AGENT_NET_GUARD_PROGRAMS"] = programs
     BIN = os.path.join(env.dir, "bin")
     install_shim(BIN)
     env.env["PATH"] = BIN + ":" + env.env["PATH"]

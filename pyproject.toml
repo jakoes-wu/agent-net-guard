@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-net-guard"
 dynamic = ["version"]
-description = "macOS network guard for Claude Code and Codex CLI: let claude and codex reach the internet only through Clash, pause them when the network is not compliant, and an optional pf killswitch for the whole Mac."
+description = "macOS network guard for AI command-line tools (Claude Code, Codex CLI, Antigravity CLI and any you list): let them reach the internet only through Clash, pause them when the network is not compliant, and an optional pf killswitch for the whole Mac."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
-keywords = ["claude", "claude-code", "codex", "codex-cli", "clash", "mihomo", "killswitch", "pf", "macos", "network"]
+keywords = ["claude", "claude-code", "codex", "codex-cli", "antigravity", "clash", "mihomo", "killswitch", "pf", "macos", "network"]
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",

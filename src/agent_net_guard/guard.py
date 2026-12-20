@@ -1,11 +1,11 @@
 #!/usr/bin/python3
-"""AI 工具网络闸门（agent-net-guard）：只允许 claude、codex 经 Clash（mihomo）出网，不合规时拒绝启动或暂停进程树。
+"""AI 工具网络闸门（agent-net-guard）：只允许受守护的程序经 Clash（mihomo）出网，不合规时拒绝启动或暂停进程树。
 
 前置条件：
   - macOS，系统自带 /usr/bin/python3（3.9+），只用标准库；依赖系统命令 ps、lsof、ifconfig、route、osascript。
   - Clash Verge Rev 的 mihomo 控制接口 unix socket 当前用户可读（默认
     /var/run/clash-verge-service/users/<uid>/verge-mihomo.sock，可用 AGENT_NET_GUARD_SOCK 覆盖）。
-  - 由同目录的包装脚本（同一份脚本装成 `claude`、`codex` 两个名字）调用：先 `check --prog <名>`，通过后后台起
+  - 由同目录的包装脚本（同一份脚本按名单装成多个名字，名单见 PROGRAMS_FILE）调用：先 `check --prog <名>`，通过后后台起
     `watch --prog <名> --root <包装脚本 PID>`，再在前台运行真正的程序。
   - codex 经 Codex HUD 运行时，真 codex 可能在 HUD 起的私有 tmux 服务下、不在包装脚本的后代里，
     watch 会跟随该服务（方案 docs/feature/feature-agent-rename.md §5.1 C1）。
@@ -13,7 +13,7 @@
     没有包环境：只能 import 标准库，不得 import agent_net_guard 包内任何模块（方案 feature-public-release.md §5.1 C）。
 
 合规定义（方案：仓库 docs/feature/feature-net-guard.md §3）：
-  被守护程序（claude / codex）进程树的外连只能到回环地址或经 TUN 网卡；本地地址是其它网卡、对端又是公网的连接，算“物理网卡直连”；
+  被守护程序进程树的外连只能到回环地址或经 TUN 网卡；本地地址是其它网卡、对端又是公网的连接，算“物理网卡直连”；
   对端是 Clash tun.route-exclude-address 里的单台主机（用户设为直连的自有服务器）时不算违规；
   能在 mihomo /connections 里按源地址和源端口对上的连接，实际出站节点不得是直连 / 拒绝类型。
 
@@ -29,13 +29,14 @@ import re
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
 import urllib.parse
 
 # 与包的 __init__.__version__ 保持一致（发版检查核对）；这里单独写一份，因为本文件不能 import 包内模块。
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 PREFIX = "[agent-net-guard]"
 LOG_PATH = os.path.expanduser("~/Library/Logs/agent-net-guard.log")
@@ -103,24 +104,33 @@ MSGS = {
     "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),
     "ks.clash_not_configured": ("not configured", "未配置"),
     # argparse 帮助文字
-    "help_desc": ("agent network guard: lets claude and codex reach the network only through Clash (TUN or a mihomo "
-                  "listener).",
-                  "AI 工具网络闸门：只允许 claude、codex 经 Clash（TUN 或 mihomo 监听器）出网。"),
+    "help_desc": ("agent network guard: lets the guarded programs (listed in ~/.config/agent-net-guard/programs) "
+                  "reach the network only through Clash (TUN or a mihomo listener).",
+                  "AI 工具网络闸门：只允许受守护的程序（名单在 ~/.config/agent-net-guard/programs）经 Clash"
+                  "（TUN 或 mihomo 监听器）出网。"),
     "help_epilog": ("Environment: AGENT_NET_GUARD_SOCK controller socket path; AGENT_NET_GUARD_PROBE_IP route probe IP "
                     "(default 1.1.1.1); AGENT_NET_GUARD_INTERVAL poll interval in seconds (default 1); "
-                    "AGENT_NET_GUARD_LANG output language en|zh (default en, or ~/.config/agent-net-guard/lang).\n"
+                    "AGENT_NET_GUARD_LANG output language en|zh (default en, or ~/.config/agent-net-guard/lang); "
+                    "AGENT_NET_GUARD_PROGRAMS path of the program list (default ~/.config/agent-net-guard/programs).\n"
                     "Examples:\n  agent-net-guard check\n  agent-net-guard check --prog codex\n  agent-net-guard watch --prog codex --root 12345\n"
                     "  AGENT_NET_GUARD_SOCK=/tmp/fake.sock agent-net-guard check",
                     "环境变量：AGENT_NET_GUARD_SOCK 控制接口路径；AGENT_NET_GUARD_PROBE_IP 路由探测 IP（默认 1.1.1.1）；"
                     "AGENT_NET_GUARD_INTERVAL 轮询间隔秒数（默认 1）；AGENT_NET_GUARD_LANG 输出语言 en|zh"
-                    "（默认 en，或 ~/.config/agent-net-guard/lang）。\n"
+                    "（默认 en，或 ~/.config/agent-net-guard/lang）；AGENT_NET_GUARD_PROGRAMS 程序名单路径"
+                    "（默认 ~/.config/agent-net-guard/programs）。\n"
                     "示例：\n  agent-net-guard check\n  agent-net-guard check --prog codex\n  agent-net-guard watch --prog codex --root 12345\n"
                     "  AGENT_NET_GUARD_SOCK=/tmp/fake.sock agent-net-guard check"),
     "help_check": ("check once before starting; exit 0 if compliant, otherwise print the reasons and exit 1",
                    "启动前检查一次，合规返回 0，否则打印原因并返回 1"),
     "help_watch": ("runtime watchdog for every descendant of --root", "运行期看门狗，监视 --root 的全部后代进程"),
-    "help_prog": ("which program the wrapper is guarding (claude or codex; default claude)",
-                  "包装脚本守护的是哪个程序（claude 或 codex，默认 claude）"),
+    "help_prog": ("which program the wrapper is guarding; check refuses names not in the program list. Without it, "
+                  "check only checks the network",
+                  "包装脚本守护的是哪个程序；check 拒绝不在名单里的名字。不给时 check 只检查网络"),
+    "prog_generic": ("the program", "程序"),
+    "unknown_prog": ("{prog} is not a guarded program (guarded: {known}; add more in {path}); not started",
+                     "{prog} 不是受守护的程序（名单：{known}；可在 {path} 里添加），已拒绝启动"),
+    "programs_fallback": ("{path} is missing or has no valid entry; using the default list {default}",
+                          "{path} 不存在或没有有效项，改用默认名单 {default}"),
     "help_root": ("PID of the wrapper script (the watchdog must be its child)", "包装脚本的 PID（看门狗必须是它的子进程）"),
 }
 
@@ -137,11 +147,125 @@ def resolve_lang():
     return "zh" if value == "zh" else "en"
 
 
-# 被守护的程序：包装脚本按自己的文件名传 --prog（方案 feature-agent-rename.md §5.1 B）。
-PROGS = ("claude", "codex")
-PROG = "claude"
-RESUME_CMDS = {"claude": "claude --resume", "codex": "codex resume --last"}
+# —— 受守护程序名单（方案 feature-program-table.md §5.1 A）——
+# 名单以用户文件为准，代码里不写程序名；用户文件读不了或没有有效项时退回安装时放在本文件旁边的默认名单。
+# 被守护的 AI 也能改这个文件，所以设计上改它只能让程序起不来（check 拒绝），不能让程序脱离看守：watch 不看名单。
+PROGRAMS_FILE = os.path.expanduser("~/.config/agent-net-guard/programs")
+PROGRAMS_ENV = "AGENT_NET_GUARD_PROGRAMS"
+DEFAULT_PROGRAMS_NAME = "programs.default"
+# DIR 里看门狗自己的文件名：名单写了它们，install-shim 会拿包装脚本覆盖它们，必须拒绝。
+RESERVED_NAMES = ("agent-net-guard", "clash-killswitch", DEFAULT_PROGRAMS_NAME)
+# 看门狗自己经 PATH 调 route、ifconfig、ps、lsof、pgrep、osascript 等系统命令；这些名字若被包装，
+# check 时会“看门狗 → 包装 → check → 看门狗 …”一路递归，之后所有会话都起不来。系统命令目录里已有的名字一律拒绝。
+SYSTEM_BIN_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+# 续接命令会原样写进终端提示与系统通知：限长度、只收可打印字符（挡住终端转义）。
+RESUME_MAX_LEN = 80
+# 名单文件读取上限；独立常量，不复用后面才定义的 CONFIG_MAX_BYTES（避免导入期依赖顺序）。
+PROGRAMS_MAX_BYTES = 64 * 1024
+# 只收小写：macOS 缺省文件系统不分大小写，大写名会和看门狗自己的文件撞名；包装脚本按调用名取 prog。
+PROGRAM_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+# 由 main() 按 --prog 设置；不给 --prog（人手工诊断）时为空串，提示里用 prog_generic 代替。
+PROG = ""
+# get_programs() 的缓存。模块级不读名单：watch 启动时不碰文件，导入期也不依赖后面的定义。
+_programs_cache = None
 LANG = resolve_lang()  # watch 只在启动时取一次，运行中改语言下一个新会话才生效
+
+
+def programs_file():
+    """用户名单路径：环境变量 AGENT_NET_GUARD_PROGRAMS 非空时用它（测试、排查用），否则 PROGRAMS_FILE。
+    每次调用时读，不在导入时取值：测试在导入之后才设环境变量。"""
+    return os.environ.get(PROGRAMS_ENV) or PROGRAMS_FILE
+
+
+def _read_small_file(path):
+    """只读普通文件的前 PROGRAMS_MAX_BYTES 字节，按 UTF-8 解码。读不了返回 None，绝不抛出。
+    O_NONBLOCK 打开再核普通文件：名单被换成命名管道时不会卡住启动。"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, PROGRAMS_MAX_BYTES)
+        return data.decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def parse_programs(path):
+    """读一个名单文件，返回 (programs, skipped)：programs 为按文件顺序的 dict 名字→续接命令，
+    skipped 为 [(行号, 原因代码)]，原因 bad_name / reserved / bad_resume / duplicate。
+    读不了（不存在、不是普通文件、不是 UTF-8、任何异常）返回 (None, [])，绝不抛出。
+    每行“名字 [续接命令…]”，续接命令省略时取名字本身；# 开头与空行忽略。"""
+    text = _read_small_file(path)
+    if text is None:
+        return None, []
+    programs, skipped = {}, []
+    try:
+        for lineno, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            name = parts[0]
+            resume = parts[1].strip() if len(parts) > 1 else name
+            if not PROGRAM_NAME_RE.match(name):
+                skipped.append((lineno, "bad_name"))
+            elif (name in RESERVED_NAMES or ".bak." in name or ".tmp." in name
+                  or any(os.path.lexists(os.path.join(d, name)) for d in SYSTEM_BIN_DIRS)):
+                # 含 .bak. / .tmp. 的名字会撞上 install-shim 自己的备份与临时文件
+                skipped.append((lineno, "reserved"))
+            elif len(resume) > RESUME_MAX_LEN or not resume.isprintable():
+                skipped.append((lineno, "bad_resume"))
+            elif name in programs:
+                skipped.append((lineno, "duplicate"))
+            else:
+                programs[name] = resume
+    except Exception:  # noqa: BLE001  解析出错按读不了处理，由调用方退回默认名单
+        return None, []
+    return programs, skipped
+
+
+def default_programs_paths():
+    """默认名单候选：本文件所在目录的 programs.default（install-shim 复制进 DIR 的那份），其次包内 data/。
+    用 abspath 不用 realpath：DIR 里的副本要先找同目录；DIR 里若是指向包的链接，第二个候选兜住。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.join(here, DEFAULT_PROGRAMS_NAME), os.path.join(here, "data", DEFAULT_PROGRAMS_NAME)]
+
+
+def load_programs(path=None):
+    """返回 (programs, skipped, source, used)。path 为 None 时取 programs_file()。
+    用户文件读得了且至少一条有效 → source "user"；否则依次试默认名单候选，读到至少一条有效 → "default"
+    （skipped 仍报用户文件的跳过行）；都不行 → ({}, skipped, "none", None)。
+    绝不抛出：包装脚本不核 watch 是否起来就前台运行真程序，名单读取出错不能连累看门狗。"""
+    skipped = []
+    try:
+        path = path or programs_file()
+        programs, skipped = parse_programs(path)
+        if programs:
+            return programs, skipped, "user", path
+        for cand in default_programs_paths():
+            fallback, _ = parse_programs(cand)
+            if fallback:
+                return fallback, skipped, "default", cand
+    except Exception:  # noqa: BLE001
+        pass
+    return {}, skipped, "none", None
+
+
+def get_programs():
+    """首次调用时读名单并缓存，之后直接返回缓存（同一进程只读一次）。"""
+    global _programs_cache
+    if _programs_cache is None:
+        _programs_cache = load_programs()
+    return _programs_cache
 
 
 def msg(key, lang=None, **kw):
@@ -149,8 +273,16 @@ def msg(key, lang=None, **kw):
     中文缺失或格式化失败退回英文；英文也失败时返回 key 加参数的原样文字。"""
     lang = lang or LANG
     # 程序名与续接命令由包装脚本经 --prog 传入；文字里用 {prog}、{resume} 占位，调用处不必每次传。
-    kw.setdefault("prog", PROG)
-    kw.setdefault("resume", RESUME_CMDS.get(PROG, PROG))
+    # 人手工诊断不给 --prog 时 PROG 为空，用通用词，免得提示里空着。
+    if "prog" not in kw:
+        generic = MSGS["prog_generic"]
+        kw["prog"] = PROG or (generic[1] if lang == "zh" else generic[0])
+    # 只有用到 {resume} 的文字才读名单：watch 里只有结束会话的提示用它，且在进程已结束之后才发。
+    if "resume" not in kw and "{resume}" in "".join(MSGS.get(key, ("", ""))):
+        try:
+            kw["resume"] = get_programs()[0].get(PROG, PROG)
+        except Exception:  # noqa: BLE001
+            kw["resume"] = PROG
     try:
         # 参数里的 Msg / KsReason 按同一语言展开：日志（英文）里不能混进用户语言的文字
         kw = {k: (v.text(lang) if isinstance(v, (Msg, KsReason)) else v) for k, v in kw.items()}
@@ -1199,14 +1331,29 @@ def main(argv=None):
     check = sub.add_parser("check", help=msg("help_check"))
     watch = sub.add_parser("watch", help=msg("help_watch"))
     for p in (check, watch):
-        p.add_argument("--prog", choices=PROGS, default="claude", help=msg("help_prog"))
+        # 不设 choices、不设默认：名单来自文件，校验放在下面只对 check 做（watch 不看名单，见方案 §5.1 B）。
+        p.add_argument("--prog", default=None, help=msg("help_prog"))
     watch.add_argument("--root", type=int, required=True, help=msg("help_root"))
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help(sys.stderr)
         return 2
     global PROG
-    PROG = args.prog
+    PROG = args.prog or ""
+    if args.command == "check" and args.prog is not None:
+        # 只在启动前核名单：不在名单里的名字拒绝启动（包装脚本随之退出 75）。不能放到 watch：包装脚本不核 watch
+        # 是否起来就运行真程序，watch 一拒绝程序就没人看守了。放在设置 PROG 之后，refuse 日志的 prog= 才有值。
+        programs, _skipped, source, used = get_programs()
+        if source == "default":
+            sys.stderr.write("{} {}\n".format(PREFIX, msg("programs_fallback", path=programs_file(), default=used)))
+        if args.prog not in programs:
+            if not PROGRAM_NAME_RE.match(PROG):
+                # 手工传进来的怪名字（含换行、空格等）按 JSON 写，免得在日志里伪造出一行
+                PROG = json.dumps(PROG)
+            log_event(os.getppid(), "refuse", reasons=["unknown_prog"], programs_file=programs_file(), source=source)
+            sys.stderr.write("{} {}\n".format(PREFIX, msg("unknown_prog", known=", ".join(programs) or "-",
+                                                           path=programs_file())))
+            return 2
     uid = os.getuid()
     args.sock = os.environ.get("AGENT_NET_GUARD_SOCK") or \
         "/var/run/clash-verge-service/users/{}/verge-mihomo.sock".format(uid)

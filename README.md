@@ -9,16 +9,16 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/jakoes-wu/agent-net-guard/blob/main/LICENSE)
 ![Platform](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-Make sure Claude Code and Codex CLI on your Mac reach the internet only through Clash: `claude` and `codex` refuse to
-start when the network is not compliant, and are paused while they run if Clash's TUN goes away. An optional
+Make sure Claude Code, Codex CLI and other AI command-line tools on your Mac reach the internet only through Clash:
+`claude`, `codex` and `agy` (or whatever you list) refuse to start when the network is not compliant, and are paused while they run if Clash's TUN goes away. An optional
 killswitch (`clash-killswitch`) blocks the whole Mac when Clash is down.
 
 ```sh
 pipx install agent-net-guard
-agent-net-guard-setup install-shim     # copies `claude` and `codex` wrappers to ~/.local/share/agent-net-guard/bin
+agent-net-guard-setup install-shim     # copies the wrappers to ~/.local/share/agent-net-guard/bin
 ```
 
-Then put that directory first on your `PATH` and keep running `claude` and `codex` as usual.
+Then put that directory first on your `PATH` and keep running `claude`, `codex` and `agy` as usual.
 
 ![agent-net-guard demo: install the wrappers, claude and codex refused while Clash TUN is off, killswitch status](https://raw.githubusercontent.com/jakoes-wu/agent-net-guard/main/docs/assets/demo.gif)
 
@@ -26,7 +26,8 @@ Then put that directory first on your `PATH` and keep running `claude` and `code
 
 The package has two independent parts. Use either or both.
 
-**The watchdog** (`agent-net-guard`, for `claude` and `codex` started in a terminal):
+**The watchdog** (`agent-net-guard`, for the guarded programs started in a terminal – `claude`, `codex` and `agy` by
+default, see [The program list](https://github.com/jakoes-wu/agent-net-guard#the-program-list)):
 
 - **Checked before every start** – Clash TUN on and up, the route to the internet goes through it, Clash not in
   direct mode, the local proxy port reachable. Otherwise the program does not start.
@@ -43,7 +44,9 @@ What the watchdog does not cover – only the killswitch protects these:
 - `codex` that keeps running after the wrapper has exited: `codex remote-control` / `app-server`, Codex HUD started
   with `--detach`, a HUD tmux session you detached from, and HUD's cmux backend;
 - Codex HUD whose state directory path contains spaces: its tmux session is not followed (logged once as
-  `tmux_follow_skip`), so `codex` there gets only the start check.
+  `tmux_follow_skip`), so `codex` there gets only the start check;
+- the shared background server of `agy` (`agy server start`): it leaves the wrapper's process tree, and `agy`
+  sessions attached to it do their network work inside that server.
 
 **The killswitch** (`clash-killswitch`, optional, for the whole Mac):
 
@@ -55,10 +58,10 @@ Both speak English or Chinese: `agent-net-guard-setup lang zh` switches the mess
 ## How it works
 
 ```text
-claude / codex ──▶ wrapper of the same name (first on PATH)
+claude / codex / agy ──▶ wrapper of the same name (first on PATH)
                      ├─ agent-net-guard check ──▶ not compliant: print reasons, exit 75
                      ├─ agent-net-guard watch ──▶ pause / end processes / close connections
-                     └─ real claude / codex (next one on PATH, in the foreground)
+                     └─ the real program (next one on PATH, in the foreground)
 ```
 
 The wrapper is one small `sh` script installed under two names. It finds the next program of its own name on
@@ -95,17 +98,20 @@ pipx install agent-net-guard
 agent-net-guard-setup install-shim
 ```
 
-`install-shim` copies four files (`claude`, `codex`, `agent-net-guard`, `clash-killswitch`) into
-`~/.local/share/agent-net-guard/bin` (choose another directory with `--dir`; wrap only one program with
-`--programs claude` or `--programs codex`). They are copies, not links: the wrappers run them with
-`/usr/bin/python3`, independent of the pipx environment. An existing file with different content is kept as
-`<name>.bak.<timestamp>`. Run `install-shim` again after every upgrade.
+`install-shim` creates the program list `~/.config/agent-net-guard/programs` if it is missing, then copies into
+`~/.local/share/agent-net-guard/bin` the default list (`programs.default`), `agent-net-guard`, `clash-killswitch`
+and one wrapper per program in the list (choose another directory with `--dir`; wrap only some of them with, for
+example, `--programs claude,codex`). They are copies, not links: the wrappers run them with `/usr/bin/python3`,
+independent of the pipx environment. Each file is written under a temporary name and then renamed, so a session
+starting during the install never sees half a file. An existing file with different content is kept as
+`<name>.bak.<timestamp>`. Run `install-shim` again after every upgrade; if you copy the files by hand instead,
+copy `programs.default` together with `agent-net-guard`.
 
 If you only want the killswitch, skip `install-shim` and go to step 4 below.
 
 ## Quick start
 
-1. Put the wrapper directory first on `PATH`, before the directories of the real `claude` and `codex`. In
+1. Put the wrapper directory first on `PATH`, before the directories of the real programs. In
    `~/.zshrc`:
 
    ```sh
@@ -113,13 +119,13 @@ If you only want the killswitch, skip `install-shim` and go to step 4 below.
    ```
 
 2. Open a new terminal and check the install. It compares the copies with the package and checks that the first
-   `claude` and `codex` on `PATH` are the wrappers:
+   program of each name on `PATH` is the wrapper:
 
    ```sh
    agent-net-guard-setup install-shim --check
    ```
 
-3. Check the network once, then use `claude` and `codex` as usual:
+3. Check the network once, then use the programs as usual:
 
    ```sh
    agent-net-guard check      # exit 0 when compliant, otherwise prints the reasons and exits 1
@@ -157,12 +163,31 @@ If the 0.1.0 killswitch is installed, install the new one as in step 4: its `ins
 settings, state and allow list, puts the new rules in place first, then removes the old killswitch. Details are in
 the [killswitch manual](https://github.com/jakoes-wu/agent-net-guard/blob/main/docs/manual/killswitch-operations.md).
 
+## The program list
+
+`~/.config/agent-net-guard/programs` lists the guarded programs, one per line: the name, then optionally the command
+that resumes the last conversation (shown when a session has to be ended). `install-shim` creates it from the
+default list:
+
+```text
+claude claude --resume
+codex codex resume --last
+agy agy -c
+```
+
+To guard another program, add a line and run `install-shim` again. To stop guarding one, remove its line and delete
+its wrapper; until you delete the wrapper, the program refuses to start (it is never started without the watchdog).
+Names must be lowercase letters, digits, `.`, `_` or `-`; the guard's own file names and names of system commands
+(in `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) are ignored, and `install-shim` prints the lines it ignored. If the file
+is missing or has no valid line, the watchdog uses the `programs.default` next to it and says so.
+`AGENT_NET_GUARD_PROGRAMS` points to another list (for tests).
+
 ## Commands
 
 | Command | What it does |
 | ---- | ---- |
-| `agent-net-guard check [--prog claude\|codex]` | Check once; exit 0 when compliant, 1 with the reasons otherwise |
-| `agent-net-guard watch --root PID` | The runtime watchdog; started by the wrapper, not by hand |
+| `agent-net-guard check [--prog NAME]` | Check once; exit 0 when compliant, 1 with the reasons otherwise; with `--prog`, exit 2 when NAME is not in the program list |
+| `agent-net-guard watch --prog NAME --root PID` | The runtime watchdog; started by the wrapper, not by hand |
 | `agent-net-guard-setup install-shim [--dir DIR] [--programs LIST] [--check]` | Copy the wrapper files, or check them |
 | `agent-net-guard-setup killswitch-files --out DIR` | Export the killswitch files with hashes and install steps |
 | `agent-net-guard-setup lang [en\|zh]` | Show or set the output language for your user |
@@ -214,7 +239,7 @@ a Mac (see [CONTRIBUTING](https://github.com/jakoes-wu/agent-net-guard/blob/main
 - The watchdog runs as your user. A program running as your user can also stop it or set `AGENT_NET_GUARD=off`. It
   protects against mistakes and broken networks, not against a hostile process. The killswitch runs as root and
   covers the whole Mac.
-- `claude` and `codex` may connect directly only to your own servers listed in the root-owned settings file, changed
+- The guarded programs may connect directly only to your own servers listed in the root-owned settings file, changed
   with `sudo killswitch-root config own-server add|remove`. Only the killswitch program writes that file, so
   allowing your own servers needs the killswitch installed (it does not have to be turned on). Each address must
   also be on Clash's `route-exclude-address` list; Clash's running config alone is not trusted, because your user
@@ -233,15 +258,22 @@ Run `AGENT_NET_GUARD=off claude update`. This skips the check and the watchdog f
 
 **My session was ended, not paused.**
 The main process itself connected over the physical interface. Such a connection stays on that interface, so the
-session cannot be resumed safely. Fix the network and run `claude --resume` or `codex resume --last`.
+session cannot be resumed safely. Fix the network and resume with the program's resume command from the list
+(`claude --resume`, `codex resume --last`, `agy -c` by default); the notice shows it.
 
 **Codex HUD's screen froze.**
 While `codex` is paused, the watchdog also pauses the private tmux session of Codex HUD (tmux would otherwise
 resume the paused program at once). It continues when the network is compliant again.
 
 **Does it cover desktop apps or other programs?**
-The watchdog covers only `claude` and `codex` started through the wrappers, while the wrapper is running (see what
-it does not cover above). The killswitch covers every program on the Mac.
+The watchdog covers only the programs in the list started through the wrappers, while the wrapper is running (see
+what it does not cover above). The killswitch covers every program on the Mac.
+
+**I installed or upgraded `agy` and it is no longer guarded.**
+Its installer may add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup files, which puts the real
+programs before the wrappers again. In every shell you use to start them, check that the wrapper comes first (for
+example `zsh -lic 'command -v agy'` and `bash -lc 'command -v agy'`), then run
+`agent-net-guard-setup install-shim --check`.
 
 ## Uninstalling
 

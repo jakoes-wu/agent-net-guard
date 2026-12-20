@@ -56,6 +56,7 @@ jobs:
           /tmp/venv/bin/agent-net-guard-setup killswitch-files --out /tmp/ks
           ls -l /tmp/ks
           /tmp/venv/bin/agent-net-guard-setup install-shim --dir /tmp/shim
-          test -x /tmp/shim/claude && test -x /tmp/shim/codex
+          test -x /tmp/shim/claude && test -x /tmp/shim/codex && test -x /tmp/shim/agy
+          test -f /tmp/shim/programs.default
           /tmp/venv/bin/agent-net-guard-setup install-shim --dir /tmp/shim1 --programs codex
           test -x /tmp/shim1/codex && test ! -e /tmp/shim1/claude

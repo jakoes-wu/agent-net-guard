@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- The guarded programs come from a list, `~/.config/agent-net-guard/programs` (one per line: the name, then
+  optionally the command that resumes the last conversation). `install-shim` creates it from the default list when it
+  is missing; adding a program is one line plus `install-shim`. `AGENT_NET_GUARD_PROGRAMS` points to another list.
+- Antigravity CLI (`agy`, resumed with `agy -c`) is in the default list. Its shared background server
+  (`agy server start`) is not followed by the watchdog.
+- `install-shim` also copies the default list to the wrapper directory as `programs.default`; the watchdog uses it
+  when the user's list is missing or has no valid line, and says so.
+
+### Changed
+
+- `install-shim --programs` defaults to every program in the list (it was `claude,codex`); `install-shim` writes
+  `programs.default` first, then the watchdog, then the wrappers, each under a temporary name and then renamed.
+- `install-shim --check` also fails when the user's list is missing.
+- `agent-net-guard check --prog NAME` exits 2 and logs `event=refuse` when NAME is not in the list; without `--prog`
+  it only checks the network. `--prog` no longer defaults to `claude`.
+- A wrapper copied to a name that is not in the list exits 75 (the check refuses it) when the real program exists,
+  127 when it does not; it used to exit 2 by itself. The nested-wrapper check now recognizes any wrapper in the same
+  directory by its content instead of by the names `claude` and `codex`.
+
 ## [0.2.1] - 2026-12-18
 
 ### Fixed

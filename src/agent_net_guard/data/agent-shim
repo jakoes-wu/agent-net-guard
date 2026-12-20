@@ -1,10 +1,11 @@
 #!/bin/sh
-# AI 工具网络闸门包装脚本：同一份脚本装成 claude、codex 两个名字，在 PATH 里排在真正的程序前面；
-# claude / codex 以及 multi-claude、multi-codex 的各个启动命令（末行按名字 exec）都会经过这里。
+# AI 工具网络闸门包装脚本：同一份脚本按名单（~/.config/agent-net-guard/programs）装成多个名字，在 PATH 里排在
+# 真正的程序前面；这些程序以及 multi-claude、multi-codex 的各个启动命令（末行按名字 exec）都会经过这里。
 #
 # 前置条件：
-#   - 由 agent-net-guard-setup install-shim 复制到 DIR（默认 ~/.local/share/agent-net-guard/bin），文件名只能是
-#     claude 或 codex；用户已把 DIR 放到 PATH 最前、位于真正程序所在目录（如 ~/.local/bin）之前；
+#   - 由 agent-net-guard-setup install-shim 复制到 DIR（默认 ~/.local/share/agent-net-guard/bin），文件名即被守护的
+#     程序名；名字在不在名单里由看门狗的 check 判定（不在就拒绝启动）。用户已把 DIR 放到 PATH 最前、位于真正程序
+#     所在目录（如 ~/.local/bin）之前；
 #   - 同目录有 agent-net-guard，系统有 /usr/bin/python3；
 #   - PATH 里本目录之后还能找到真正的同名程序。
 # 流程：启动前检查（不合规返回 75）→ 后台起看门狗 → 前台运行真正的程序 → 透传其退出码。
@@ -28,17 +29,8 @@ guard="$self_dir/agent-net-guard"
 
 # 提示一律写成“if [ "$lang" = zh ] 中文 else 英文”两段，单测按这个形状核对没有漏翻的中文。
 
-# 只守护这两个程序：被复制成别的名字时不能去 PATH 里找同名程序替它放行。
-case "$prog" in
-  claude|codex) ;;
-  *)
-    if [ "$lang" = zh ]; then
-      echo "[agent-net-guard] 本包装脚本只能以 claude 或 codex 的名字运行（当前：$prog）" >&2
-    else
-      echo "[agent-net-guard] this wrapper only works as claude or codex (now: $prog)" >&2
-    fi
-    exit 2 ;;
-esac
+# 这里不核名字：不在名单里的名字由下面的 check 拒绝（退出 75）。跳过 check 的只有两条路：嵌套（外层看门狗已覆盖
+# 本进程）和 AGENT_NET_GUARD=off（用户显式关掉），放行同名真程序都不会让它脱离看守。
 
 # 层数兜底：Codex HUD 改版后若认不出它的包装，“包装 → HUD → 包装 → HUD …”会无限嵌套，这里截断。
 depth=$(( ${AGENT_NET_GUARD_DEPTH:-0} + 1 ))
@@ -63,10 +55,21 @@ if [ -n "${AGENT_NET_GUARD_ACTIVE:-}" ]; then
     p=$(/bin/ps -o ppid= -p "$p" 2>/dev/null | /usr/bin/tr -d ' ')
     case "$p" in ''|0|1) break ;; esac
     if [ "$p" = "$AGENT_NET_GUARD_ACTIVE" ]; then
-      # 防 PID 复用：祖先的命令行里得有本目录下的 claude 或 codex 包装脚本路径。
+      # 防 PID 复用：祖先的命令行里得有本目录下的某个包装脚本路径。取 "$self_dir/" 之后到空格的名字，
+      # 该文件须与本脚本内容相同才算（看门狗、默认名单等同目录文件内容不同，不会被误认）。
       # 外层经 PATH 里未解析的链接目录启动时路径对不上，按非嵌套处理（多检查一次、多起一个看门狗），只会更严。
-      case "$(/bin/ps -o args= -p "$p" 2>/dev/null)" in
-        *"$self_dir"/claude|*"$self_dir"/claude\ *|*"$self_dir"/codex|*"$self_dir"/codex\ *) nested=1 ;;
+      anc_args=$(/bin/ps -o args= -p "$p" 2>/dev/null)
+      case "$anc_args" in
+        *"$self_dir"/*)
+          anc=${anc_args#*"$self_dir"/}
+          anc=${anc%% *}
+          case "$anc" in
+            ''|*/*|agent-net-guard|clash-killswitch|programs.default) ;;
+            *)
+              if [ -f "$self_dir/$anc" ] && /usr/bin/cmp -s "$self_dir/$anc" "$self_dir/$prog"; then
+                nested=1
+              fi ;;
+          esac ;;
       esac
       break
     fi
