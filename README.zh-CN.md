@@ -48,6 +48,13 @@ agent-net-guard-setup install-shim     # 把包装脚本复制到 ~/.local/share
 
 - 一组 pf 防火墙规则，只放行经 Clash、Clash 节点和放行名单的流量；Clash 退出后任何程序（含桌面应用、浏览器）都上
   不了公网。一个 launchd 守护进程每 10 秒自检一次规则。
+- 查号码保护（默认关，`sudo killswitch-root config dns-guard on IP…`）：把各网络服务的查号台（DNS）设成经 TUN
+  由 Clash 回答的公网地址，并拦下发往内网查号台（VPN、热点、路由器下发的）的查询，断网开关本身放行这些查询。
+  VPN 客户端改了查号台，守护进程 10 秒内改回（改成的是走 Clash 的公网查号台时不改回，例如 Clash Verge 的
+  “DNS 设置”一直写入的那些）；关闭保护或断网开关时恢复原设置。
+- `sudo killswitch-root rollback` 退回安装的上一版。
+- `clash-killswitch list` 列出每个放行地址的来源和说明：节点名自动取自 Clash 配置，其它说明用
+  `sudo killswitch-root config note IP 说明` 写。
 
 两部分都支持中英文：`agent-net-guard-setup lang zh` 切换提示语言，默认英文。
 
@@ -177,7 +184,7 @@ agy agy -c
 | `agent-net-guard-setup killswitch-files --out DIR` | 导出断网开关的文件，附哈希值和安装步骤 |
 | `agent-net-guard-setup lang [en\|zh]` | 查看或设置本用户的输出语言 |
 | `clash-killswitch status` / `list` | 断网开关状态与放行名单，只读，不用 `sudo` |
-| `sudo /usr/local/libexec/clash-killswitch/killswitch-root -h` | 断网开关控制：`on`、`off`、`reload` 等 |
+| `sudo /usr/local/libexec/clash-killswitch/killswitch-root -h` | 断网开关控制：`on`、`off`、`reload`、`config dns-guard`、`rollback` 等 |
 
 包装脚本拒绝启动程序时退出码为 75，在 `PATH` 里找不到真正的程序时为 127，其余情况透传程序自己的退出码。
 
@@ -196,7 +203,7 @@ agy agy -c
 | `~/.local/share/agent-net-guard/bin/` | 两个包装脚本及两个辅助副本 |
 | `~/.config/agent-net-guard/lang` | 语言选择（`en` 或 `zh`） |
 | `~/Library/Logs/agent-net-guard.log` | 日志：`refuse`、`pause`、`resume`、`kill_session`、`kill_proc`、`tmux_follow` 等 |
-| `/Library/Application Support/clash-killswitch/config.json` | root 所有的设置：Clash 用户、自有服务器、语言 |
+| `/Library/Application Support/clash-killswitch/config.json` | root 所有的设置：Clash 用户、自有服务器、地址说明、语言 |
 | `/Library/Application Support/clash-killswitch/state/` | 断网开关状态与放行名单（仅 root 可读） |
 | `/usr/local/libexec/clash-killswitch/` | 断网开关程序 |
 | `/Library/LaunchDaemons/io.github.jakoes-wu.clash-killswitch.plist` | 断网开关自检守护进程 |

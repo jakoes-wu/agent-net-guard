@@ -14,8 +14,9 @@ import json
 import os
 import sys
 import time
+import unicodedata
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 STATUS_PATH = "/var/run/clash-killswitch.status"
 ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
@@ -29,7 +30,7 @@ MSGS = {
 
 Shows the killswitch state (read-only, no sudo): setting, self-check result, allow-list size, last self-check,
 Clash settings, addresses in Clash that are not on the allow list, and extra-list edits not yet applied.
-list prints every allowed address and where it came from (read-only; changes show up within 10 seconds).
+list prints every allowed address, where it came from and its note (read-only; changes show up within 10 seconds).
 
 Turn on / off / refresh the list (needs the sudo password):
   sudo {cmd} on
@@ -43,7 +44,7 @@ Output language: AGENT_NET_GUARD_LANG=en|zh, or agent-net-guard-setup lang zh (d
 
 查看整机断网开关状态（只读，不需要 sudo）：开关设定、自检结果、放行名单条数、上次自检时间、
 Clash 设置、Clash 里不在放行名单的地址、额外名单是否改了还没生效。
-list 列出放行名单的每个地址与来源（只读，不需要 sudo；名单改动最迟 10 秒后反映出来）。
+list 列出放行名单的每个地址、来源与说明（只读，不需要 sudo；名单改动最迟 10 秒后反映出来）。
 
 开 / 关 / 刷新名单（需 sudo 密码）：
   sudo {cmd} on
@@ -99,6 +100,21 @@ list 列出放行名单的每个地址与来源（只读，不需要 sudo；名�
     "src.clash_direct_note": ("Clash direct list: {note}", "Clash 直连名单：{note}"),
     "src.extra": ("extra list", "额外名单"),
     "src.extra_note": ("extra list: {note}", "额外名单：{note}"),
+    # 说明列（方案 feature-allow-notes.md §5.1 E；与 root 程序 reload 输出的同名条目一致）
+    "kind.node": ("Clash node", "Clash 节点"),
+    "kind.clash_direct": ("Clash direct list", "Clash 直连名单"),
+    "kind.extra": ("extra list", "额外名单"),
+    "desc.node": ("node: {names}", "节点名：{names}"),
+    "desc.nodes": ("shared by {n} nodes: {names}", "{n} 个节点共用：{names}"),
+    "desc.sep": ("; ", "；"),
+    "desc.none": ("no note", "无说明"),
+    "col.ip": ("Address", "地址"),
+    "col.source": ("Source", "来源"),
+    "col.note": ("Note", "说明"),
+    "list_note_hint": ("To add a note: sudo {cmd} config note <address> <note>, then sudo {cmd} reload",
+                       "补说明：sudo {cmd} config note <地址> <说明>，再 sudo {cmd} reload"),
+    "list_notes_old": ("No notes yet: after upgrading the killswitch program, run sudo {cmd} reload once",
+                       "还没有说明：开关程序升级后运行一次 sudo {cmd} reload"),
     "ks.no_allow_list": ("no allow list", "没有放行名单"),
     "ks.pf_disabled": ("pf is disabled", "pf 未启用"),
     "ks.anchor_missing": ('the main ruleset lacks anchor "com.apple/*"', '主规则集缺 anchor "com.apple/*"'),
@@ -107,7 +123,31 @@ list 列出放行名单的每个地址与来源（只读，不需要 sudo；名�
     "ks.probe_unreadable": ("cannot read the probe rule counter", "读不到探针规则计数"),
     "ks.probe_not_counted": ("the probe packet was not counted by the anchor rule (the anchor may not be evaluated)",
                              "探针包未被锚点规则计数（锚点可能未被求值）"),
+    "ks.dns_rules_mismatch": ("the DNS block rules do not match the DNS guard state",
+                              "查号码拦截规则与查号码保护的状态不符"),
     "ks.read_failed": ("read failed", "读取失败"),
+    # 查号码保护（状态文件 dns_guard 字段，方案 feature-dns-guard.md §5.2）
+    "line_dns": ("DNS guard: {v}", "查号码保护：{v}"),
+    "dns.old_root": ("unknown (the killswitch program is an older version)", "未知（旧版 root 程序）"),
+    "dns.off": ("off", "关"),
+    "dns.waiting": ("on, waits for the killswitch (DNS servers {servers})", "开，等断网开关打开后生效（查号台 {servers}）"),
+    "dns.active": ("on, DNS queries go to {servers} (answered by Clash)", "开，查号码改问 {servers}（由 Clash 回答）"),
+    "dns.applying": ("on, DNS servers {servers}; the block rules are not in place yet", "开，查号台 {servers}；拦截规则尚未装上"),
+    "dns.kept": ("; {n} service(s) keep public DNS servers set by another program (also answered by Clash)",
+                 "；{n} 个服务用着别的程序设的公网查号台（同样由 Clash 回答）"),
+    "dns.fixes": ("; changed back {n} times, last {svc} at {when}", "；已改回 {n} 次，最近一次 {svc}，{when}"),
+    "dns.problem": ("; problem: {v}", "；问题：{v}"),
+    "dnsp.route": ("the DNS servers are not routed through the Clash TUN", "查号台不走 Clash 网卡"),
+    "dnsp.not_activated": ("not turned on yet, run sudo {cmd} config dns-guard on",
+                           "尚未打开，请运行 sudo {cmd} config dns-guard on"),
+    "dnsp.scutil": ("the system still uses other DNS servers", "系统仍在用别的查号台"),
+    "dnsp.clash_dns": ("the Clash dns section is not suitable", "Clash 的 dns 段不合适"),
+    "dnsp.set_failed": ("reading or changing a network service's DNS servers failed", "读取或修改网络服务的查号台失败"),
+    "dnsp.restore_pending": ("some services' DNS servers are not restored yet (retried every 10 s)",
+                             "有服务的查号台还没恢复（每 10 秒重试）"),
+    "dnsp.budget": ("not finished in this round, continues in the next", "本轮没做完，下一轮继续"),
+    "dnsp.status_error": ("the DNS guard state could not be read (see /var/log/clash-killswitch.log)",
+                          "读不到查号码保护的状态（见 /var/log/clash-killswitch.log）"),
     "ks.timeout": ("read timed out", "读取超时"),
     "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),
     "ks.clash_not_configured": ("not configured", "未配置"),
@@ -173,6 +213,34 @@ def source_text(src):
     return note or str(kind or "")
 
 
+def source_label(src):
+    """来源列的短名（备注已在说明列里）；认不出的来源走 source_text 原样显示。"""
+    key = "kind." + str(src.get("kind")) if isinstance(src, dict) else ""
+    return msg(key) if key in MSGS else source_text(src)
+
+
+def note_text(e):
+    """说明列的文字：用户写的在前，节点名在后且总带前缀（节点名不可信，不能看起来像用户写的）。全空返回空串。"""
+    note, names, count = str(e.get("note") or ""), str(e.get("node_names") or ""), e.get("node_count")
+    parts = [note] if note else []
+    if names:
+        parts.append(msg("desc.nodes", n=count, names=names) if isinstance(count, int) and count > 1
+                     else msg("desc.node", names=names))
+    return msg("desc.sep").join(parts)
+
+
+def pad_cell(text, width):
+    """按终端显示宽度补空格（中文等宽字符占两格），列才能对齐。"""
+    used = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+    return text + " " * max(0, width - used)
+
+
+def screen_text(text):
+    """把终端编码编不出的字符换成 ?：节点名、说明常有中文或国旗，英文终端直接打印会抛异常。"""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(enc, "replace").decode(enc, "replace")
+
+
 def read_status():
     """返回 (状态字典, 退出码)；状态为 None 时已打印原因。"""
     try:
@@ -184,6 +252,35 @@ def read_status():
     except (OSError, ValueError) as exc:
         print(msg("unreadable", err=exc), file=sys.stderr)
         return None, 1
+
+
+def dns_text(st):
+    """状态文件 dns_guard 字段 → 一行说明。旧版 root 程序不写该字段：显示“未知”，不能当成“关”。"""
+    dg = st.get("dns_guard")
+    if not isinstance(dg, dict):
+        return msg("dns.old_root")
+    servers = ", ".join(str(x) for x in dg.get("servers") or []) or "-"
+    if not dg.get("enabled"):
+        text = msg("dns.off")
+    elif not dg.get("effective"):
+        text = msg("dns.waiting", servers=servers)
+    elif dg.get("applied"):
+        text = msg("dns.active", servers=servers)
+    else:
+        text = msg("dns.applying", servers=servers)
+    kept = dg.get("kept")
+    if dg.get("effective") and isinstance(kept, int) and kept > 0:
+        # 被留着的服务（见 killswitch-root DnsAccept）问的不是上面列的地址：要写出来，免得以为全都改成了指定查号台
+        text += msg("dns.kept", n=kept)
+    fixes = dg.get("fixes")
+    if isinstance(fixes, int) and fixes > 0 and isinstance(dg.get("last_fix_at"), (int, float)):
+        text += msg("dns.fixes", n=fixes, svc=dg.get("last_fix_service") or "?",
+                    when=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(dg["last_fix_at"])))
+    problem = dg.get("problem")
+    if problem:
+        key = "dnsp." + str(problem)
+        text += msg("dns.problem", v=msg(key, cmd=ROOT_CMD) if key in MSGS else str(problem))
+    return text
 
 
 def cmd_status():
@@ -211,6 +308,7 @@ def cmd_status():
         print(msg("line_unlisted_error", err=codes_text(st["unlisted_error"]), cmd=ROOT_CMD))
     if st.get("extra_pending"):
         print(msg("line_extra_pending", cmd=ROOT_CMD))
+    print(msg("line_dns", v=dns_text(st)))
     print("\n" + msg("line_hint", cmd=ROOT_CMD))
     return 0
 
@@ -240,8 +338,18 @@ def cmd_list():
         print(msg("list_empty", when=when))
         return 0
     print(msg("list_head", n=len(entries), when=when))
-    for e in entries:
-        print("  {:<16} {}".format(str(e.get("ip", "?")), source_text(e.get("source"))))
+    if not any("note" in e for e in entries):
+        # root 程序是旧版，或升级后还没 reload：没有说明数据，不能显示成“无说明”
+        for e in entries:
+            print(screen_text("  {:<16} {}".format(str(e.get("ip", "?")), source_text(e.get("source")))))
+        print(msg("list_notes_old", cmd=ROOT_CMD))
+        return 0
+    rows = [(msg("col.ip"), msg("col.source"), msg("col.note"))]
+    rows += [(str(e.get("ip", "?")), source_label(e.get("source")), note_text(e) or msg("desc.none")) for e in entries]
+    for ip, source, note in rows:
+        print(screen_text("  {} {} {}".format(pad_cell(ip, 16), pad_cell(source, 18), note)))
+    if not all(note_text(e) for e in entries):
+        print(msg("list_note_hint", cmd=ROOT_CMD))
     return 0
 
 

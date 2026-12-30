@@ -34,6 +34,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 
 # —— 固定路径：全部写死，不用 ~ / $HOME（sudo 可能保留调用者环境，按“会保留”设计）——
 LIBEXEC_DIR = "/usr/local/libexec/clash-killswitch"
@@ -81,6 +82,29 @@ LAUNCHCTL = "/bin/launchctl"
 ROUTE = "/sbin/route"
 PS = "/bin/ps"
 
+# —— 查号码保护（方案 docs/feature/feature-dns-guard.md）：开关在 config.json 的 dns_guard，只在断网开关打开时生效 ——
+NETWORKSETUP = "/usr/sbin/networksetup"
+SCUTIL = "/usr/sbin/scutil"
+DSCACHEUTIL = "/usr/bin/dscacheutil"
+KILLALL = "/usr/bin/killall"
+# 各网络服务原来的查号台 {"服务名": [地址…]}（空列表 = 原来用 DHCP 下发的）；只在保护生效期间存在，
+# 全部恢复成功才删。它在就说明还有服务没恢复，uninstall / rollback 据此拒绝继续。
+DNS_ORIG_PATH = STATE_DIR + "/dns-orig.json"
+# “各服务已设成指定查号台、且 scutil --dns 核对通过”的标记（空文件）。拦截规则只在它存在时装（dns_block_wanted），
+# 任何恢复动作开始前先删它：保证拦截晚于设置生效出现、早于设置改回消失，中途崩溃也不会“查号台是内网的、拦截却在”。
+DNS_APPLIED_PATH = STATE_DIR + "/dns-applied"
+DNS_TRIAL_NAME = "www.apple.com"   # 试运行实际查号用的域名
+DNS_TRIAL_TRIES = 3
+DNS_TRIAL_TIMEOUT_S = 5.0          # 试运行单次查号的子进程超时
+DNS_SCUTIL_WAIT_S = 3.0            # 改完设置后等系统解析配置跟上的上限（每 0.5 s 查一次）
+DNS_SERVERS_MAX = 4
+DNS_CMD_TIMEOUT_S = 3.0            # networksetup / scutil 单次超时
+# 自检里查号码部分的总预算：自检每 10 s 一次，看门狗 30 s 没刷新就报“未自检”，这部分不能拖住整轮。
+DNS_ROUND_BUDGET_S = 6.0
+# rollback 用：install-root.sh 升级时把旧版存成 .prev；rollback 换回时把当前版存成 .next，便于再换回来。
+PREV_PATH = LIBEXEC_DIR + "/killswitch-root.prev"
+NEXT_PATH = LIBEXEC_DIR + "/killswitch-root.next"
+
 # 自检探针：发往 TEST-NET-2 的 UDP 9 端口，规则里第一条专门丢它，包计数增加才证明锚点确实被执行（不只是“规则还在”）。
 PROBE_IP = "198.51.100.1"
 PROBE_PORT = 9
@@ -89,6 +113,7 @@ YAML_MAX_BYTES = 1024 * 1024
 ALLOW_MAX = 32
 UNLISTED_MAX = 8
 NOTE_MAX_CHARS = 120
+NOTES_MAX = 64           # 设置文件 notes 的条数上限：设置文件超过 CONFIG_MAX_BYTES 会整份失效，不能让说明把它撑大
 LOCK_WAIT_S = 15.0       # 用户命令等锁上限；自检拿不到锁直接跳过本轮
 SCAN_TIMEOUT_S = 2.0     # 读 clash-verge.yaml 的子进程超时
 CMD_TIMEOUT_S = 10.0     # 单条外部命令超时
@@ -128,10 +153,17 @@ Commands:
   allow-extra disable IP       disable an entry
   config show                  show the settings
   config set-clash-user USER   use USER's Clash Verge Rev config (required before the first reload)
-  config own-server add IP     allow claude / codex to connect directly to your own server IP (watchdog; the IP must also
+  config own-server add IP [NOTE]
+                               allow claude / codex to connect directly to your own server IP (watchdog; the IP must also
                                be on the Clash route-exclude-address list)
   config own-server remove IP  remove such a server
+  config note IP [NOTE]        set the note shown for IP in the allow list; without NOTE, delete it (then run reload)
   config set-lang en|zh        output language of this program and of the install hints
+  config dns-guard on [IP...]  DNS guard (off by default, works only while the killswitch is on): set every network
+                               service's DNS servers to these public IPv4 addresses (answered by Clash through the TUN)
+                               and block DNS queries to LAN DNS servers; without IP, use the saved ones
+  config dns-guard off         turn the DNS guard off and restore every service's original DNS servers
+  rollback                     go back to the previous installed version (turns the DNS guard off first)
   -h, --help                   show this help
 
 Extra-list edits take effect only after reload. Read-only status (no sudo): clash-killswitch status
@@ -154,10 +186,16 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
   allow-extra disable IP       停用条目
   config show                  显示设置
   config set-clash-user 用户名 使用该用户的 Clash Verge Rev 配置（第一次 reload 前必须设置）
-  config own-server add IP     允许 claude / codex 直连自己的服务器（看门狗；该地址还须在 Clash 的
+  config own-server add IP [说明]
+                               允许 claude / codex 直连自己的服务器（看门狗；该地址还须在 Clash 的
                                route-exclude-address 里）
   config own-server remove IP  移除这台服务器
+  config note IP [说明]        给地址写一句说明，显示在放行名单里；不给说明则删除（改完再 reload）
   config set-lang en|zh        本程序与安装提示的输出语言
+  config dns-guard on [IP...]  查号码保护（默认关，只在断网开关打开时起作用）：把各网络服务的查号台设成这些公网
+                               IPv4 地址（经 TUN 由 Clash 回答），并拦下发往内网查号台的查询；不给 IP 用已保存的
+  config dns-guard off         关闭查号码保护，各网络服务的查号台恢复原样
+  rollback                     退回安装的上一版（先关闭查号码保护）
   -h, --help                   显示本帮助
 
 额外名单改完不自动生效，要再运行 reload。状态查看（免 sudo）：clash-killswitch status
@@ -218,10 +256,59 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
                         "allow-extra 子命令只有 list / add / enable / disable，见 -h"),
     "allow_extra_usage": ("usage: allow-extra add IP NOTE / allow-extra enable|disable IP",
                           "用法：allow-extra add IP 备注 / allow-extra enable|disable IP"),
-    "config_usage": ("usage: config show | set-clash-user USER | own-server add|remove IP | set-lang en|zh, see -h",
-                     "用法：config show | set-clash-user 用户名 | own-server add|remove IP | set-lang en|zh，见 -h"),
+    "config_usage": ("usage: config show | set-clash-user USER | own-server add IP [NOTE] | own-server remove IP | "
+                     "note IP [NOTE] | set-lang en|zh | "
+                     "dns-guard on [IP...] | dns-guard off, see -h",
+                     "用法：config show | set-clash-user 用户名 | own-server add IP [说明] | own-server remove IP | "
+                     "note IP [说明] | set-lang en|zh | "
+                     "dns-guard on [IP...] | dns-guard off，见 -h"),
+    # 查号码保护（方案 feature-dns-guard.md）
+    "dns_servers_empty": ("no DNS server given and none saved; usage: config dns-guard on IP [IP...]",
+                          "没有给查号台地址，也没有已保存的；用法：config dns-guard on IP [IP...]"),
+    "dns_server_bad": ("DNS server {value} is not a public IPv4 address", "查号台 {value} 不是公网 IPv4 地址"),
+    "dns_server_allowed": ("DNS server {ip} is on the allow list: its queries would leave directly instead of through "
+                           "Clash; pick another address",
+                           "查号台 {ip} 在放行名单里：发给它的查询会直接出去、不经 Clash，请换一个地址"),
+    "dns_servers_too_many": ("at most {max} DNS servers", "查号台最多 {max} 个"),
+    "dns_clash_bad": ("Clash itself would ask LAN or system DNS servers ({items}); the guard blocks those, so Clash "
+                      "could not resolve. Change the Clash dns section first",
+                      "Clash 自己查号码会问内网或系统查号台（{items}），保护会拦下它们、Clash 就查不到；"
+                      "请先改 Clash 配置的 dns 段"),
+    "dns_clash_unreadable": ("the Clash config could not be checked: {err}", "无法检查 Clash 配置：{err}"),
+    "dns_saved_later": ("Saved. The DNS guard takes effect when the killswitch is turned on.",
+                        "已保存。断网开关打开后查号码保护才生效。"),
+    "dns_on_done": ("DNS guard on: DNS queries now go to {servers} and are answered by Clash.",
+                    "查号码保护已打开：查号码改问 {servers}，由 Clash 回答。"),
+    "dns_failed": ("the DNS guard could not be turned on ({why}); every service's DNS servers were restored and the "
+                   "guard was switched off. {detail}",
+                   "查号码保护没能打开（{why}）；各网络服务的查号台已恢复原样，保护已关闭。{detail}"),
+    "dns.route": ("the DNS servers are not routed through the Clash TUN", "查号台不走 Clash 网卡"),
+    "dns.set_failed": ("reading or changing a network service's DNS servers failed", "读取或修改网络服务的查号台失败"),
+    "dns.scutil": ("the system still uses other DNS servers", "系统仍在用别的查号台"),
+    "dns.trial": ("a test lookup failed", "试查号码失败"),
+    "dns.clash_dns": ("the Clash dns section is not suitable", "Clash 的 dns 段不合适"),
+    "dns_off_done": ("DNS guard off; every service's DNS servers were restored.",
+                     "查号码保护已关闭，各网络服务的查号台已恢复原样。"),
+    "dns_restore_incomplete": ("restoring the DNS servers did not fully succeed, so nothing else was changed. Run these "
+                               "by hand, then try again:\n{cmds}",
+                               "查号台没能全部恢复，其它操作没有执行。请手工运行下面的命令后再试：\n{cmds}"),
+    "rollback_no_prev": ("{path} does not exist; there is no previous version to go back to",
+                         "没有 {path}，没有可退回的上一版"),
+    "rollback_prev_bad": ("{path} does not compile ({err}); nothing was changed", "{path} 编译不通过（{err}），未做任何改动"),
+    # 不能教用户先 off 再 on：off 到 on 之间整机没有断网保护，会话可以直连
+    "rollback_block_left": ("the DNS block rules are still in the anchor, so the previous version was not installed "
+                            "(it cannot tell they are there). Wait about 10 s for the daemon to remove them (or run "
+                            "sudo /usr/local/libexec/clash-killswitch/killswitch-root reload), then run rollback again",
+                            "锚点里仍有查号码拦截规则，未换回上一版（旧版认不出它们）。等约 10 秒让守护进程撤掉"
+                            "（或运行 sudo /usr/local/libexec/clash-killswitch/killswitch-root reload），再重新 rollback"),
+    "rollback_done": ("Went back to the previous version (the current one is kept as {next}). Check with: "
+                      "clash-killswitch status",
+                      "已退回上一版（当前版另存为 {next}）。用 clash-killswitch status 确认"),
     "own_exists": ("{ip} is already on the own-server list", "自有服务器名单里已有 {ip}"),
     "own_missing": ("{ip} is not on the own-server list", "自有服务器名单里没有 {ip}"),
+    "note_missing": ("{ip} has no note", "{ip} 没有说明"),
+    "notes_too_many": ("at most {max} addresses can have a note; delete one first (config note IP)",
+                       "最多给 {max} 个地址写说明，请先删掉一条（config note IP）"),
     # 屏幕输出
     "must_root": ("killswitch-root must run as root (sudo), see -h", "killswitch-root 须以 root 运行（sudo），见 -h"),
     "bad_cmd": ("killswitch-root: unknown command or extra arguments: {args}, see -h",
@@ -232,6 +319,14 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
     "src.clash_direct": ("Clash direct list", "Clash 直连"),
     "src.extra": ("extra list: {note}", "额外名单：{note}"),
     "no_note": ("no note", "无备注"),
+    # 放行名单的说明列（方案 feature-allow-notes.md §5.1 E；与 clash-killswitch list 的同名条目一致）
+    "kind.node": ("Clash node", "Clash 节点"),
+    "kind.clash_direct": ("Clash direct list", "Clash 直连名单"),
+    "kind.extra": ("extra list", "额外名单"),
+    "desc.node": ("node: {names}", "节点名：{names}"),
+    "desc.nodes": ("shared by {n} nodes: {names}", "{n} 个节点共用：{names}"),
+    "desc.sep": ("; ", "；"),
+    "desc.none": ("no note", "无说明"),
     "plan_head": ("Allow list ({n} entries):", "放行名单（{n} 条）："),
     "plan_added": ("   <- added", "   ← 新增"),
     "plan_removed": ("<- removed", "← 删除"),
@@ -277,6 +372,9 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
     "config_own_hint": ("Running watchdogs re-read this on every check; the address must also be on the Clash "
                         "route-exclude-address list.",
                         "运行中的看门狗每轮都会重读；该地址还须在 Clash 的 route-exclude-address 里才放行。"),
+    "config_note_hint": ("If the address is on the allow list, its note shows after sudo {cmd} reload; config show "
+                         "lists every note.",
+                         "地址在放行名单里时，运行 sudo {cmd} reload 后显示；全部说明用 config show 看。"),
     # 状态文件里的原因代码（显示用；与 clash-killswitch status 的同名条目一致）
     "ks.no_allow_list": ("no allow list", "没有放行名单"),
     "ks.pf_disabled": ("pf is disabled", "pf 未启用"),
@@ -286,6 +384,8 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
     "ks.probe_unreadable": ("cannot read the probe rule counter", "读不到探针规则计数"),
     "ks.probe_not_counted": ("the probe packet was not counted by the anchor rule (the anchor may not be evaluated)",
                              "探针包未被锚点规则计数（锚点可能未被求值）"),
+    "ks.dns_rules_mismatch": ("the DNS block rules do not match the DNS guard state",
+                              "查号码拦截规则与查号码保护的状态不符"),
     "ks.read_failed": ("read failed", "读取失败"),
     "ks.timeout": ("read timed out", "读取超时"),
     "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),
@@ -458,6 +558,167 @@ def parse_clash_yaml(text):
     return servers, excludes, device
 
 
+_YAML_ESCAPE_RE = re.compile(r'\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(["\\]))')
+
+
+def _yaml_scalar(raw):
+    """单行 YAML 标量 → 文字：先判引号再去注释（引号里的 # 是内容）。认不出的转义按原文保留，不抛异常。"""
+    def unescape(m):
+        if m.group(4):
+            return m.group(4)
+        code = int(m.group(1) or m.group(2) or m.group(3), 16)
+        return chr(code) if code <= 0x10FFFF else m.group(0)
+    raw = raw.strip()
+    if raw.startswith("'"):
+        m = re.match(r"'((?:[^']|'')*)'", raw)
+        if m:
+            return m.group(1).replace("''", "'")
+    elif raw.startswith('"'):
+        m = re.match(r'"((?:[^"\\]|\\.)*)"', raw)
+        if m:
+            return _YAML_ESCAPE_RE.sub(unescape, m.group(1))
+    elif raw.startswith("#"):
+        return ""
+    return re.split(r"\s#", raw, maxsplit=1)[0].strip()
+
+
+def parse_node_names(text):
+    """从 clash-verge.yaml 取节点名，返回 {地址: [节点名…]}；只用于显示，不参与放行判断，不抛异常。
+
+    与 parse_clash_yaml 分开写：那个函数决定放行范围，不为显示改它；认节点的规则（第一个“- ”的缩进、键所在列）相同。
+    节点名不可信（Clash 配置普通用户可写）：去掉不可打印字符，并去掉显示时用作分隔的分号，防止冒充用户写的说明。
+    """
+    names, node = {}, {}
+    section = dash_indent = key_col = None
+
+    def flush():
+        name = "".join(ch if ch.isprintable() and ch not in ";；" else " " for ch in node.get("name", ""))
+        name = " ".join(name.split())
+        if name and node.get("server"):
+            try:
+                names.setdefault(validate_host_ip(node["server"], Msg("what.node")), []).append(name)
+            except KillswitchError:
+                pass   # 地址不合格由 validate_clash 报错，这里只管名字
+        node.clear()
+
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        top = _top_level_key(line)
+        if top is not None:
+            flush()
+            section, dash_indent, key_col = top, None, None
+            continue
+        if section != "proxies":
+            continue
+        item = re.match(r"^(\s*)-\s+(.*)$", line)
+        if item and (dash_indent is None or len(item.group(1)) == dash_indent):
+            flush()
+            dash_indent, key_col, body = len(item.group(1)), item.start(2), item.group(2)
+        elif _indent(line) == key_col:
+            body = line.strip()
+        else:
+            continue
+        m = re.match(r"^([\"']?)(name|server)\1:\s*(.*)$", body)
+        if m:
+            node[m.group(2)] = _yaml_scalar(m.group(3))
+    flush()
+    return names
+
+
+# Clash dns 段里这些键的值是 Clash 自己查号码时会问的查号台；保护打开后发往内网 53 端口的查询（包括 Clash 自己发的）
+# 都被拦下，所以它们不能指向内网地址、system（系统查号台）或 dhcp://（网卡下发的查号台）。
+CLASH_DNS_LIST_KEYS = ("nameserver", "default-nameserver", "proxy-server-nameserver", "direct-nameserver", "fallback")
+
+
+def _clash_dns_entry_bad(value):
+    """一条 Clash 查号台写法是否会问内网 / 系统查号台。域名写法不算（它由 default-nameserver 解析，那一项单独查）。"""
+    v = value.strip().strip("'\"").strip()
+    low = v.lower()
+    if low == "system" or low.startswith("system:") or low.startswith("dhcp://"):
+        return True
+    host = v.split("#", 1)[0]
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0]
+    if host.startswith("["):   # [IPv6]:端口
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:   # IPv4:端口 或 域名:端口
+        host = host.split(":", 1)[0]
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    return not addr.is_global and not addr.is_loopback   # 回环不经网卡，拦截规则管不到它
+
+
+def _clash_dns_label(value):
+    """报错用的写法摘要：只留协议与主机，去掉路径和 # 后缀（DoH 路径里可能带私人令牌，报错会进终端和 root 日志）。"""
+    v = value.strip().strip("'\"").split("#", 1)[0]
+    if "://" in v:
+        scheme, rest = v.split("://", 1)
+        return scheme + "://" + rest.split("/", 1)[0]
+    return v.split("/", 1)[0][:80]
+
+
+def _yaml_inline_list(value):
+    """`[a, b]` 拆成列表；不是方括号写法时把整个值当成一项（空值返回空列表）。"""
+    value = value.strip()
+    if value.startswith("[") and value.endswith("]"):
+        return [p.strip() for p in value[1:-1].split(",") if p.strip()]
+    return [value] if value else []
+
+
+def parse_clash_dns(text):
+    """只读 clash-verge.yaml 顶层 dns 段，返回会让 Clash 自己去问内网 / 系统查号台的条目（“键: 协议://主机”摘要，去重保序）。
+
+    查 CLASH_DNS_LIST_KEYS 这几个列表键和 nameserver-policy 各项的值。读不懂的写法（nameserver-policy 用行内 {…}）
+    也算一条不合格：拿不准时宁可不打开保护，免得打开后 Clash 查不到号码、整机上不了网。
+    与 parse_clash_yaml 一样用逐行状态机，不读其它段。
+    """
+    bad = []
+    section = None
+    child_indent = None   # dns 段直接子键的缩进（取第一个子键）
+    key = None            # 当前所在的 dns 子键（只关心列表键与 nameserver-policy）
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        top = _top_level_key(line)
+        if top is not None:
+            section, child_indent, key = top, None, None
+            continue
+        if section != "dns":
+            continue
+        ind = _indent(line)
+        if child_indent is None:
+            child_indent = ind
+        body = line.strip()
+        if ind <= child_indent and not body.startswith("- "):
+            m = re.match(r"^([A-Za-z0-9_.-]+):(\s+(.*))?$", body)
+            key = m.group(1) if m else None
+            inline = (m.group(3) or "").strip() if m else ""
+            if key in CLASH_DNS_LIST_KEYS:
+                bad.extend(key + ": " + _clash_dns_label(v) for v in _yaml_inline_list(inline)
+                           if _clash_dns_entry_bad(v))
+            elif key == "nameserver-policy" and inline not in ("", "{}"):
+                bad.append("nameserver-policy: (inline)")
+            continue
+        if key in CLASH_DNS_LIST_KEYS:
+            item = re.match(r"^-\s+(.*?)\s*$", body)
+            if item and _clash_dns_entry_bad(item.group(1)):
+                bad.append(key + ": " + _clash_dns_label(item.group(1)))
+        elif key == "nameserver-policy":
+            item = re.match(r"^-\s+(.*?)\s*$", body)
+            if item:
+                values = [item.group(1)]
+            else:
+                # 规则键本身可能含冒号（geosite:cn）：取第一个后面跟空白或行尾的冒号作分隔
+                m = re.match(r"^(.*?):(\s+|$)(.*)$", body)
+                values = _yaml_inline_list(m.group(3)) if m else []
+            bad.extend(key + ": " + _clash_dns_label(v) for v in values if _clash_dns_entry_bad(v))
+    return _dedup(bad)
+
+
 def validate_clash(servers, excludes, device):
     """校验 parse_clash_yaml 的结果，返回 (nodes, excludes) 两个去重保序的公网地址列表；任一项不合格抛 KillswitchError。
 
@@ -601,7 +862,18 @@ def allow_entries(data):
     if not isinstance(data, dict) or not isinstance(data.get("ips"), list):
         return []
     sources = data.get("sources") if isinstance(data.get("sources"), dict) else {}
-    return [{"ip": str(ip), "source": _source_field(sources.get(ip, ""))} for ip in data["ips"][:ALLOW_MAX]]
+    # 没有 notes（升级后还没 reload）时不带说明字段，list 据此提示“运行一次 reload”，不会误报成“无说明”
+    notes = data.get("notes") if isinstance(data.get("notes"), dict) else None
+    return [dict({"ip": str(ip), "source": _source_field(sources.get(ip, ""))},
+                 **(_note_field(notes.get(ip)) if notes is not None else {})) for ip in data["ips"][:ALLOW_MAX]]
+
+
+def _note_field(item):
+    """allow.json 的一条 notes → 状态文件里的三个字段；类型不对按空处理：自检直接走到这里，不能抛异常。"""
+    item = item if isinstance(item, dict) else {}
+    count = item.get("node_count")
+    return {"note": str(item.get("note") or ""), "node_names": str(item.get("node_names") or ""),
+            "node_count": count if isinstance(count, int) and not isinstance(count, bool) else 0}
 
 
 def _source_field(src):
@@ -625,15 +897,102 @@ def source_text(src):
     return str(kind)
 
 
-def render_rules(device, allow_ips):
+# —— 放行名单的说明（方案 feature-allow-notes.md）：只用于显示，不影响放行哪些地址 ——
+
+def config_notes(cfg):
+    """设置文件里的说明 {地址: 说明}；字段缺失、类型不对、含不可打印字符的项一律忽略（只有手改文件才会出现，
+    照用会让 reload 写文件时抛异常或把控制字符打到终端）。"""
+    notes = cfg.get("notes")
+    if not isinstance(notes, dict):
+        return {}
+    return {ip: note for ip, note in notes.items() if isinstance(note, str) and note and note.isprintable()}
+
+
+def set_note(cfg, ip, note):
+    """改 cfg["notes"] 里的一条：note 非空为新增或覆盖，空串为删除。
+
+    说明不能写进 own_servers：看门狗遇到不是纯 IP 的项会把整份名单当空，已开着的会话会因此被暂停。
+    """
+    notes = dict(cfg["notes"]) if isinstance(cfg.get("notes"), dict) else {}
+    if note:
+        notes[ip] = note
+        if len(notes) > NOTES_MAX:
+            raise KillswitchError("notes_too_many", max=NOTES_MAX)
+    elif ip in notes:
+        del notes[ip]
+    else:
+        raise KillswitchError("note_missing", ip=ip)
+    cfg["notes"] = notes
+
+
+def _note_args(words):
+    """命令行里的说明参数 → 说明；完全没给返回空串。给了但全是空白（多半是空变量）报用法错误，不当成“没给”。"""
+    if not words:
+        return ""
+    note = " ".join(words).strip()
+    if not note:
+        raise KillswitchError("config_usage")
+    _check_note(note, None)
+    return note
+
+
+def _is_ip(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def allow_notes(allow, names, cfg_notes, extra_entries):
+    """放行名单每个地址的说明 {地址: {"note", "node_names", "node_count"}}，写进 allow.json 的 notes（不含语言）。
+
+    额外名单备注从 extra_entries 取：地址同时在 Clash 名单里时，merge_allow 保留的是备注为空的 Clash 来源。
+    """
+    extra = {e["ip"]: e["note"] for e in extra_entries if e["enabled"]}
+    out = {}
+    for ip, src in allow.items():
+        nodes = names.get(ip, []) if src.get("kind") == "node" else []
+        joined = ", ".join(nodes)
+        if len(joined) > NOTE_MAX_CHARS:
+            joined = joined[:NOTE_MAX_CHARS - 1] + "…"
+        out[ip] = {"note": cfg_notes.get(ip) or extra.get(ip, ""), "node_names": joined, "node_count": len(nodes)}
+    return out
+
+
+def note_text(item):
+    """说明列的文字：用户写的在前，节点名在后且总带前缀（节点名不可信，不能看起来像用户写的）。"""
+    parts = [item["note"]] if item["note"] else []
+    if item["node_names"]:
+        parts.append(msg("desc.nodes", n=item["node_count"], names=item["node_names"]) if item["node_count"] > 1
+                     else msg("desc.node", names=item["node_names"]))
+    return msg("desc.sep").join(parts) or msg("desc.none")
+
+
+def pad_cell(text, width):
+    """按终端显示宽度补空格（中文等宽字符占两格），列才能对齐。"""
+    used = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+    return text + " " * max(0, width - used)
+
+
+def screen_text(text):
+    """把终端编码编不出的字符换成 ?：节点名、说明常有中文或国旗，英文终端直接打印会抛异常、中断 reload。"""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(enc, "replace").decode(enc, "replace")
+
+
+def render_rules(device, allow_ips, dns_block=False):
     """生成锚点规则文本（§5.1 A 规则）。device 不合格抛 KillswitchError：它原样进规则，不能让任意字符串拼进 pf。
 
     第一条是自检探针；quick 保证命中即止（子锚点里的 quick 结束整个规则集，2026-12-12 已核）。回环一条不建状态，原因见该行注释。IPv6 放行写成表 <ks_v6_ok>：`to ! { … }` 在本机 pfctl 报语法错误（已核）。
+
+    dns_block 为 True 时（查号码保护生效且设置已核对，见 dns_block_wanted）在放行内网之前加两行，拦下发往内网 /
+    链路本地查号台的查询；为 False 时输出与 0.3.0 逐字相同（旧版程序按条数核对，退回时不会误判）。
     """
     if not device or not DEVICE_RE.match(device):
         raise KillswitchError("device_bad", device=device)
     allow = ", ".join(allow_ips)
-    return "\n".join([
+    lines = [
         "table <ks_lan>     const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }",
         "table <ks_v6_ok>   const { fe80::/10, ff00::/8 }",
         "table <ks_allow>   const { " + allow + " }",
@@ -649,7 +1008,117 @@ def render_rules(device, allow_ips):
         "block drop out quick inet all",
         "block drop out quick inet6 all",
         "",
-    ])
+    ]
+    if dns_block:
+        # 放在“经 TUN 放行”和 DHCP 放行之后：发往 Clash 的查询与 DHCP 不受影响；放在“放行内网”之前：内网查号台被拦。
+        # block return 让发起方立刻收到拒绝（TCP 复位 / ICMP 不可达），不必等超时。
+        at = lines.index("pass  out quick inet to <ks_lan>")
+        lines[at:at] = [
+            "block return out quick inet proto { udp tcp } from any to <ks_lan> port 53",
+            "block return out quick inet6 proto { udp tcp } from any to <ks_v6_ok> port 53",
+        ]
+    return "\n".join(lines)
+
+
+def validate_dns_servers(raw_list, allow_ips):
+    """查号码保护的查号台：去重保序的公网 IPv4 列表，最多 DNS_SERVERS_MAX 个；不合格抛 KillswitchError。
+
+    必须是公网地址：发往公网地址的查询按默认路由进 TUN、由 Clash 回答（打开时另由 dns_route_ok 实核）。
+    不能在放行名单里：名单地址被 Clash 排除在 TUN 外（route-exclude-address），查询会直接出去，等于直连查号。
+    """
+    servers = []
+    for raw in raw_list:
+        value = str(raw).strip()
+        try:
+            addr = ipaddress.IPv4Address(value)
+        except ValueError:
+            raise KillswitchError("dns_server_bad", value=value[:60])
+        if not addr.is_global or addr.is_multicast:
+            raise KillswitchError("dns_server_bad", value=value)
+        if str(addr) in allow_ips:
+            raise KillswitchError("dns_server_allowed", ip=str(addr))
+        if str(addr) not in servers:
+            servers.append(str(addr))
+    if not servers:
+        raise KillswitchError("dns_servers_empty")
+    if len(servers) > DNS_SERVERS_MAX:
+        raise KillswitchError("dns_servers_too_many", max=DNS_SERVERS_MAX)
+    return servers
+
+
+def parse_services(text):
+    """networksetup -listallnetworkservices 的输出 → 服务名列表。
+
+    第一行是说明（以 An asterisk 开头）跳过；行首 * 表示停用，去掉 * 后照样列入（停用服务的设置也要记下、恢复）。
+    服务名里的空格（含连续空格、行尾空格）原样保留：它要原样传回 networksetup，改动一个字符就找不到服务。
+    """
+    names = []
+    for i, line in enumerate(text.splitlines()):
+        if i == 0 and line.startswith("An asterisk"):
+            continue
+        name = line[1:] if line.startswith("*") else line
+        if name.strip():
+            names.append(name)
+    return names
+
+
+def parse_getdnsservers(text):
+    """networksetup -getdnsservers 的输出 → 地址列表；“There aren't any DNS Servers set on …”为空列表（用 DHCP 下发的）。
+    认不出的输出返回 None（调用方本轮不改该服务）：把报错当成“没有查号台”会在恢复时把它清空。"""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) == 1 and lines[0].startswith("There aren't any DNS Servers set on"):
+        return []
+    if not lines:
+        return None
+    for ln in lines:
+        try:
+            ipaddress.ip_address(ln.split("%", 1)[0])
+        except ValueError:
+            return None
+    return lines
+
+
+def parse_scutil_dns(text):
+    """scutil --dns 的输出 → [{"scoped": bool, "domain": str 或 None, "servers": [...]}]，每个 resolver 一项。
+
+    “DNS configuration (for scoped queries)”之后的属于带作用域的部分。domain 只认独立的 `domain :` 行，
+    `search domain[0] :` 不算（它只是搜索后缀，不让该 resolver 变成某个域专用）。
+    """
+    resolvers, scoped, cur = [], False, None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("DNS configuration"):
+            scoped = "scoped" in s
+            cur = None
+            continue
+        if re.match(r"^resolver #\d+$", s):
+            cur = {"scoped": scoped, "domain": None, "servers": []}
+            resolvers.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = re.match(r"^nameserver\[\d+\]\s*:\s*(\S+)$", s)
+        if m:
+            cur["servers"].append(m.group(1))
+            continue
+        m = re.match(r"^domain\s*:\s*(\S+)$", s)
+        if m:
+            cur["domain"] = m.group(1)
+    return resolvers
+
+
+def scutil_default_servers(resolvers):
+    """所有缺省解析器（不带 domain，含带作用域部分）用到的查号台，去重保序。"""
+    return _dedup(srv for r in resolvers if r["domain"] is None for srv in r["servers"])
+
+
+def dns_strip(values, servers):
+    """去掉属于 servers 的地址：VPN 客户端会把“原有查号台”（即保护设的地址）接在自己的后面，记原值时要剔除。
+    只在 servers 全部出现在 values 里时才剔除：别的工具写的列表恰好含其中一两个（如 Clash Verge 的公网列表里正好有保护用的
+    某个地址）时，那是它自己的值，剔掉就恢复不全。"""
+    if not servers or not all(srv in values for srv in servers):
+        return list(values)
+    return [v for v in values if v not in servers]
 
 
 def unlisted_from_scan(scan, allow_ips, extra_entries):
@@ -706,11 +1175,12 @@ def read_bytes(path):
         return None
 
 
-def run(cmd, check=False):
-    """以固定环境运行外部命令，返回 (退出码, 标准输出 + 标准错误)。超时按失败处理（退出码 -1）。"""
+def run(cmd, check=False, timeout=None):
+    """以固定环境运行外部命令，返回 (退出码, 标准输出 + 标准错误)。超时按失败处理（退出码 -1）。
+    timeout 缺省 CMD_TIMEOUT_S；查号码保护的命令传更短的值，免得一条卡住拖垮整轮自检。"""
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=SAFE_ENV,
-                           timeout=CMD_TIMEOUT_S, stdin=subprocess.DEVNULL)
+                           timeout=timeout or CMD_TIMEOUT_S, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         if check:
             raise KillswitchError("cmd_timeout", cmd=" ".join(cmd))
@@ -823,6 +1293,37 @@ def _update_config(change):
     return cfg
 
 
+def dns_guard_config(cfg=None):
+    """设置文件里的查号码保护开关，返回 (enabled, servers)。字段缺失、类型不对、地址不合格一律按关闭 (False, [])：
+    设置文件归 root，但宁可不生效也不能把读不懂的值拿去改整机查号台。"""
+    if cfg is None:
+        cfg, state = read_config()
+        if state != "ok":
+            return False, []
+    dg = cfg.get("dns_guard")
+    if not isinstance(dg, dict) or not isinstance(dg.get("servers"), list):
+        return False, []
+    try:
+        # 放行名单不在这里比：名单可能在保护打开后才变，那种情况由 dns_route_ok 实核路由、报 route
+        servers = validate_dns_servers([str(x) for x in dg["servers"]], [])
+    except KillswitchError:
+        return False, []
+    return dg.get("enabled") is True, servers
+
+
+def _dns_config_disable():
+    """锁内把 dns_guard.enabled 改为 false（保留 servers，下次 on 不用重给地址）。设置文件写不进时只记日志：
+    调用方接着要做恢复，不能因为这一步失败就把查号台留在改过的状态。"""
+    def change(cfg):
+        if isinstance(cfg.get("dns_guard"), dict):
+            cfg["dns_guard"]["enabled"] = False
+    try:
+        _update_config(change)
+        log("dns-guard: config enabled=false")
+    except (KillswitchError, OSError) as exc:
+        log("dns-guard: could not write enabled=false: {}".format(exc))
+
+
 class Lock:
     """子命令互斥锁（flock 按“打开的文件”计，同一进程再开一次也互斥，所以只在命令入口取一次）。"""
 
@@ -920,8 +1421,9 @@ def read_clash_text():
 
 
 def scan_clash_inline():
-    """在当前进程读并校验 Clash 名单，返回 {"nodes", "excludes", "device", "error", "detail"}。
-    error 为固定代码或空；detail 为 {"code", "args"}（只进日志，英文），没有时为空字典。"""
+    """在当前进程读并校验 Clash 名单，返回 {"nodes", "excludes", "device", "dns_bad", "error", "detail"}。
+    error 为固定代码或空；detail 为 {"code", "args"}（只进日志，英文），没有时为空字典。
+    dns_bad 是 parse_clash_dns 的结果（查号码保护打开前核对用）；文件读到了就有，节点校验失败也照带，读不到时没有该键。"""
     try:
         text = read_clash_text()
     except KillswitchError as exc:
@@ -929,12 +1431,24 @@ def scan_clash_inline():
         return {"error": err, "detail": exc.msg.as_dict()}
     except OSError as exc:
         return {"error": SCAN_ERR_READ, "detail": {"code": "os_error", "args": {"err": str(exc)[:200]}}}
+    dns_bad = parse_clash_dns(text)
     try:
         servers, excludes, device = parse_clash_yaml(text)
         nodes, excl = validate_clash(servers, excludes, device)
     except KillswitchError as exc:
-        return {"error": SCAN_ERR_INVALID, "detail": exc.msg.as_dict()}
-    return {"nodes": nodes, "excludes": excl, "device": device, "error": "", "detail": {}}
+        return {"error": SCAN_ERR_INVALID, "detail": exc.msg.as_dict(), "dns_bad": dns_bad}
+    return {"nodes": nodes, "excludes": excl, "device": device, "dns_bad": dns_bad, "error": "", "detail": {}}
+
+
+def clash_dns_problem(scan):
+    """按一次扫描结果判断 Clash 的 dns 段能否配合查号码保护；能返回 None，不能返回说明原因的 Msg。
+    文件没读到（dns_bad 缺失）也算不能：拿不准时不打开保护。"""
+    if not isinstance(scan, dict) or not isinstance(scan.get("dns_bad"), list):
+        err = (scan or {}).get("error") if isinstance(scan, dict) else ""
+        return Msg("dns_clash_unreadable", err=Msg("ks." + err) if ("ks." + str(err)) in MSGS else str(err))
+    if scan["dns_bad"]:
+        return Msg("dns_clash_bad", items=", ".join(str(v)[:80] for v in scan["dns_bad"][:8]))
+    return None
 
 
 def _scan_child_alive():
@@ -1000,12 +1514,519 @@ def expected_rule_count(rules_path):
 
 def _load_rules(allow):
     """按 allow.json 生成规则并装进锚点，记下期望条数。不取锁，调用方须已持锁。"""
-    text = render_rules(allow.get("device"), allow.get("ips", []))
+    dns_block = dns_block_wanted()   # 带不带查号码拦截行只由它决定（方案 feature-dns-guard.md §5.1 A）
+    text = render_rules(allow.get("device"), allow.get("ips", []), dns_block=dns_block)
     atomic_write(RULES_PATH, text, 0o644)
     count = expected_rule_count(RULES_PATH)
     run([PFCTL, "-o", "none", "-a", ANCHOR, "-f", RULES_PATH], check=True)
     atomic_write(EXPECTED_PATH, str(count), 0o600)
-    log("rules loaded count={} allow={} device={}".format(count, len(allow.get("ips", [])), allow.get("device")))
+    log("rules loaded count={} allow={} device={} dns_block={}".format(
+        count, len(allow.get("ips", [])), allow.get("device"), dns_block))
+
+
+# ———————————————————————— 查号码保护（方案 feature-dns-guard.md §5.1）————————————————————————
+# 调用约定：dns_activate / dns_deactivate / dns_restore / dns_enforce 都不取锁，调用方须已持锁（与 _ 开头的子命令同）。
+
+# 本进程内的查号码保护运行结果，write_status / update_status_dns 写进状态的 dns_guard 字段。每次自检是新进程，
+# problem 只描述本轮；改回次数等计数从上一份状态带过来再加上本轮的。
+DNS_RT = {"problem": "", "fixes_add": 0, "last_fix_at": 0, "last_fix_service": "", "kept": None}
+
+
+class Budget:
+    """自检里查号码部分的时间预算。deadline 为 None 表示不限（用户在场的命令）。
+    每次发起子进程前问 ok()：剩余不足一次命令超时就停，剩下的服务留到下一轮，保证整轮自检按时写状态。"""
+
+    def __init__(self, seconds=None):
+        self.deadline = None if seconds is None else time.monotonic() + seconds
+
+    def ok(self, need=DNS_CMD_TIMEOUT_S):
+        return self.deadline is None or self.deadline - time.monotonic() >= need
+
+    def left(self):
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+
+
+def dns_effective():
+    """查号码保护是否生效：断网开关意图为 on，且设置里开关为开、查号台合格。两个开关任一关闭本功能就完全不起作用。"""
+    if read_intent() != "on":
+        return False
+    enabled, servers = dns_guard_config()
+    return enabled and bool(servers)
+
+
+def dns_block_wanted():
+    """锚点里该不该有查号码拦截行：保护生效，且“设置已改好并核对过”的标记存在。_load_rules 与 check_rules 只认这一处。"""
+    return dns_effective() and os.path.exists(DNS_APPLIED_PATH)
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def touch_status():
+    """只把上一份状态的 checked_at 刷新成现在再写回：保护的打开 / 恢复要持锁较久，这期间守护进程的自检拿不到锁会跳过，
+    不刷新的话看门狗会报“超过 30 秒未自检”。状态文件不存在或写失败都不影响主流程。"""
+    try:
+        data = read_status()
+        if data:
+            data["checked_at"] = int(time.time())
+            atomic_write(STATUS_PATH, json.dumps(data, ensure_ascii=False) + "\n", 0o644)
+    except OSError:
+        pass
+
+
+def _int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def dns_status_field(prev):
+    """状态文件的 dns_guard 字段（方案 §5.2）。prev 为上一份状态，计数从它带过来。任何异常都退回最小字段：
+    状态文件是断网开关的生命线，不能因为这个附加字段写不出来。"""
+    try:
+        enabled, servers = dns_guard_config()
+        effective = read_intent() == "on" and enabled and bool(servers)
+        pg = prev.get("dns_guard") if isinstance(prev.get("dns_guard"), dict) else {}
+        problem = DNS_RT["problem"]
+        if not problem and not effective and os.path.exists(DNS_ORIG_PATH):
+            problem = "restore_pending"   # 保护已不生效，但还有服务的查号台没恢复（下一轮自检继续恢复）
+        return {"enabled": enabled, "effective": effective,
+                "applied": effective and os.path.exists(DNS_APPLIED_PATH),
+                "servers": servers, "problem": problem,
+                "fixes": _int(pg.get("fixes")) + DNS_RT["fixes_add"],
+                "last_fix_at": DNS_RT["last_fix_at"] or _int(pg.get("last_fix_at")),
+                "last_fix_service": DNS_RT["last_fix_service"] or str(pg.get("last_fix_service") or ""),
+                # kept 为 None = 本进程没跑过 dns_enforce（如 config dns-guard on 另起的进程）：沿用上一份，别写成 0
+                "kept": (_int(pg.get("kept")) if DNS_RT["kept"] is None else DNS_RT["kept"]) if effective else 0}
+    except Exception as exc:  # noqa: BLE001  附加字段出错不能让状态写不出来
+        log("dns-guard: status field failed: {}".format(exc))
+        return {"problem": "status_error"}
+
+
+def update_status_dns():
+    """只更新状态文件里的 dns_guard 字段（自检查号码部分做完、或保护打开 / 关闭之后）。"""
+    try:
+        data = read_status()
+        if not data:
+            return data
+        data["dns_guard"] = dns_status_field(data)
+        atomic_write(STATUS_PATH, json.dumps(data, ensure_ascii=False) + "\n", 0o644)
+        DNS_RT["fixes_add"] = 0
+        return data
+    except OSError:
+        return {}
+
+
+def dns_services(budget):
+    """全部网络服务名；命令失败、超时或预算不够返回 None。"""
+    if not budget.ok():
+        return None
+    rc, out = run([NETWORKSETUP, "-listallnetworkservices"], timeout=DNS_CMD_TIMEOUT_S)
+    return parse_services(out) if rc == 0 else None
+
+
+def dns_get(svc):
+    """某服务当前的手工查号台（空列表 = 没设，用 DHCP 下发的）；读失败或输出认不出返回 None。"""
+    rc, out = run([NETWORKSETUP, "-getdnsservers", svc], timeout=DNS_CMD_TIMEOUT_S)
+    return parse_getdnsservers(out) if rc == 0 else None
+
+
+def dns_set(svc, ips):
+    """把某服务的手工查号台设成 ips（空列表写 empty，即恢复成用 DHCP 下发的）；返回是否成功。"""
+    rc, out = run([NETWORKSETUP, "-setdnsservers", svc] + (list(ips) or ["empty"]), timeout=DNS_CMD_TIMEOUT_S)
+    if rc != 0 or "Error" in out:
+        log("dns-guard: set {} to {} failed rc={}: {}".format(svc, list(ips) or "empty", rc, out.strip()[:200]))
+        return False
+    return True
+
+
+def dns_flush_cache():
+    """清系统查号缓存：改完查号台后让下一次查询立刻问新的查号台，不等旧缓存过期。失败只记日志。"""
+    for cmd in ([DSCACHEUTIL, "-flushcache"], [KILLALL, "-HUP", "mDNSResponder"]):
+        rc, out = run(cmd, timeout=DNS_CMD_TIMEOUT_S)
+        if rc != 0:
+            log("dns-guard: {} rc={}: {}".format(" ".join(cmd), rc, out.strip()[:200]))
+
+
+def dns_orig_read():
+    """读 dns-orig.json，返回 {服务名: [地址…]}；文件不存在返回 None。内容读不懂时记日志、按空字典处理
+    （该文件只由本程序在锁内原子写，读不懂说明已损坏，留着它只会让 uninstall / rollback 永远拒绝）。"""
+    raw = read_text(DNS_ORIG_PATH)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and all(isinstance(k, str) and isinstance(v, list)
+                                          and all(isinstance(x, str) for x in v) for k, v in data.items()):
+            return data
+    except ValueError:
+        pass
+    log("dns-guard: dns-orig.json is unreadable, treating it as empty")
+    return {}
+
+
+def dns_orig_write(orig):
+    atomic_write(DNS_ORIG_PATH, json.dumps(orig, ensure_ascii=False, sort_keys=True) + "\n", 0o600)
+
+
+def _dns_orig_write_quiet(orig):
+    """恢复途中更新记录：写失败（如磁盘满）只记日志。多留几个已恢复的服务只会让下一轮再设一遍，
+    不能因此让 off / config dns-guard off 中途报错、拿不到手工恢复命令。"""
+    try:
+        dns_orig_write(orig)
+    except OSError as exc:
+        log("dns-guard: updating dns-orig.json failed: {}".format(exc))
+
+
+def dns_same(current, servers):
+    """当前值算不算“我们设的”：地址集合相同即可，不看顺序。别的工具（如 Clash Verge）写入同一组地址但顺序不同时，
+    查号码照样问这几个；若按顺序比，dns_strip 会把它们全剔掉、把原值误记成空列表，关保护时就恢复成“交给路由器分配”。"""
+    return len(current) == len(servers) and set(current) == set(servers)
+
+
+def dns_follow(orig, svc, current, servers):
+    """跟随外部写入（方案 §5.1 B）：current 不是我们设的值、且剔除 servers 后不等于记下的原值，说明 VPN 客户端等刚写过，
+    把剔除后的值记成新的原值并落盘，返回是否有改动。首次见到的服务记下当前值原样（还没被我们改过）。
+    必须在改回之前落盘：先改后记、中途崩溃，就丢了外部写入的值。"""
+    if svc not in orig:
+        orig[svc] = list(current)
+        dns_orig_write(orig)
+        log("dns-guard: original recorded {} {}".format(svc, current))
+        return True
+    if dns_same(current, servers):
+        return False
+    stripped = dns_strip(current, servers)
+    if stripped != orig[svc]:
+        orig[svc] = stripped
+        dns_orig_write(orig)
+        log("dns-guard: original updated {} {}".format(svc, stripped))
+        return True
+    return False
+
+
+def dns_route_bad(servers, device, budget=None):
+    """返回路由不走 Clash 网卡的查号台 [(地址, 实际网卡)]。不走 TUN 的查询 Clash 截不到，设成它等于直连查号。
+    预算用完时没查到的地址记为 (地址, "budget")：没核过的一律当成不合格，不能据此去改设置。"""
+    bad = []
+    for ip in servers:
+        if budget is not None and not budget.ok():
+            bad.append((ip, "budget"))
+            continue
+        touch_status()
+        rc, out = run([ROUTE, "-n", "get", ip], timeout=DNS_CMD_TIMEOUT_S)
+        m = re.search(r"^\s*interface:\s*(\S+)", out, re.M)
+        iface = m.group(1) if (rc == 0 and m) else "?"
+        if not device or iface != device:
+            bad.append((ip, iface))
+    for ip, iface in bad:
+        if iface != "budget":
+            log("dns-guard: route not via {}: {} -> {}".format(device, ip, iface))
+    return bad
+
+
+class DnsAccept:
+    """判断别人写的查号台能不能留着不改回（方案 §5.1 E“公网查号台放行”）。
+
+    别的工具也可能在维持自己的查号台，最常见的是 Clash Verge 的“DNS 设置”开关：它每隔约 10 s 把当前上网服务的
+    查号台改成自己的公网列表。保护见一次改回一次，两边就每 10 s 来回拉锯（每次都改设置、清查号缓存、记日志）。
+    这类列表全是公网地址、路由走 Clash 网卡时，查询照样由 Clash 回答，不会漏，所以留着、只记成原值。
+    放过的条件缺一不可：非空（空 = 交给 DHCP / 路由器通告，会用回内网查号台）、全是公网 IPv4（内网、回环、
+    链路本地、IPv6 一律不放）、不在放行名单（名单地址不进 TUN，等于直连查号）、路由走 Clash 网卡。
+    同一轮内路由结果按地址缓存；预算不够没查到路由的地址按不合格算（宁可改回，也不放过没核过的）。"""
+
+    def __init__(self, servers, device, allow_ips, budget=None):
+        self.servers = list(servers)
+        self.device = device
+        self.allow_ips = set(allow_ips or ())
+        self.budget = budget
+        self.route_ok = {}
+
+    def ok(self, values):
+        if not values:
+            return False
+        others = [v for v in values if v not in self.servers]
+        for value in others:
+            try:
+                addr = ipaddress.IPv4Address(value)
+            except ValueError:
+                return False
+            if not addr.is_global or addr.is_multicast or value in self.allow_ips:
+                return False
+        todo = [v for v in others if v not in self.route_ok]
+        if todo:
+            bad = {ip for ip, _ in dns_route_bad(todo, self.device, self.budget)}
+            for ip in todo:
+                self.route_ok[ip] = ip not in bad
+        return all(self.route_ok[v] for v in others)
+
+
+def dns_scutil_check(servers, accept=None):
+    """系统解析配置核对（试运行第 1 步）：所有缺省解析器只用 servers 里的查号台（至少有一个）；给了 accept（DnsAccept）时，
+    它放过的公网查号台也算合格（别的工具维持的公网列表，见 DnsAccept）。返回 (是否通过, 实际查号台)。"""
+    rc, out = run([SCUTIL, "--dns"], timeout=DNS_CMD_TIMEOUT_S)
+    if rc != 0:
+        return False, []
+    used = scutil_default_servers(parse_scutil_dns(out))
+    if not used:
+        return False, used
+    others = [srv for srv in used if srv not in servers]
+    return (not others) or (accept is not None and accept.ok(others)), used
+
+
+def dns_scutil_wait(servers, budget, accept=None):
+    """改完设置后系统写入解析配置有延迟：最多等 DNS_SCUTIL_WAIT_S，每 0.5 s 查一次。"""
+    deadline = time.monotonic() + DNS_SCUTIL_WAIT_S
+    while True:
+        touch_status()
+        ok, used = dns_scutil_check(servers, accept)
+        if ok or time.monotonic() >= deadline or not budget.ok():
+            log("dns-guard: scutil check {} resolvers={}".format("ok" if ok else "failed", used))
+            return ok
+        time.sleep(0.5)
+
+
+def dns_trial_lookup():
+    """试运行第 2 步：清缓存后实际查一次号码，最多 DNS_TRIAL_TRIES 次，任一次拿到 IPv4 即成功。
+    答案是否是 Clash 的 fake-ip（198.18.0.0/15）只记日志：Clash 的 fake-ip-filter 里的域名会拿到真实地址。"""
+    dns_flush_cache()
+    start = time.monotonic()
+    for attempt in range(1, DNS_TRIAL_TRIES + 1):
+        touch_status()
+        rc, out = run([DSCACHEUTIL, "-q", "host", "-a", "name", DNS_TRIAL_NAME], timeout=DNS_TRIAL_TIMEOUT_S)
+        for m in re.finditer(r"^ip_address:\s*(\S+)", out, re.M):
+            try:
+                addr = ipaddress.IPv4Address(m.group(1))
+            except ValueError:
+                continue
+            log("dns-guard: trial ok answer={} fake={} elapsed={:.1f} attempt={}".format(
+                addr, addr in ipaddress.ip_network("198.18.0.0/15"), time.monotonic() - start, attempt))
+            return True
+        if attempt < DNS_TRIAL_TRIES:
+            time.sleep(1)
+    return False
+
+
+def dns_restore(budget=None):
+    """按 dns-orig.json 把各服务的查号台恢复原样，返回是否全部恢复（没有要恢复的也算 True）。
+
+    先删 dns-applied（此后不会再装拦截行）。全部成功才删 dns-orig.json；有失败或预算用完就保留它，下一轮自检继续。
+    已不存在的服务（如网卡被删除）跳过：它不会再参与查号，留着它会让恢复永远不完整。"""
+    budget = budget or Budget()
+    _unlink(DNS_APPLIED_PATH)
+    orig = dns_orig_read()
+    if orig is None:
+        return True
+    services = dns_services(budget)
+    if services is None:
+        DNS_RT["problem"] = "budget" if not budget.ok() else "set_failed"
+        return False
+    pending = []
+    for svc, ips in sorted(orig.items()):
+        if svc not in services:
+            log("dns-guard: restore skipped {} (service no longer exists)".format(svc))
+            del orig[svc]
+            _dns_orig_write_quiet(orig)
+            continue
+        if not budget.ok():
+            pending.append(svc)
+            continue
+        touch_status()
+        if dns_set(svc, ips):
+            log("dns-guard: restore {} to {}".format(svc, ips or "empty"))
+            # 恢复好的立即从记录里去掉：命令很慢、一轮做不完时，下一轮从剩下的接着做，不会每轮重设前面那几个
+            del orig[svc]
+            _dns_orig_write_quiet(orig)
+        else:
+            log("dns-guard: restore failed {}".format(svc))
+            pending.append(svc)
+    if budget.ok(2 * DNS_CMD_TIMEOUT_S):
+        dns_flush_cache()
+    if pending:
+        if not budget.ok():
+            log("dns-guard: round budget exceeded, {} services left".format(len(pending)))
+        return False
+    _unlink(DNS_ORIG_PATH)
+    log("dns-guard: restored all services")
+    return True
+
+
+def dns_deactivate():
+    """关闭保护的固定顺序（方案 §5.1 B）：① 删标记 → ② 意图为 on 时按不带拦截行重装规则 → ③ 恢复各服务。
+    先撤拦截再改回：反过来会有一段“查号台已是内网的、拦截还在”，查号码卡顿。返回是否全部恢复。"""
+    _unlink(DNS_APPLIED_PATH)
+    if read_intent() == "on":
+        try:
+            allow = load_allow()
+        except ValueError as exc:
+            log("dns-guard: allow.json unreadable, rules not reloaded: {}".format(exc))
+            allow = None
+        if allow is not None:
+            try:
+                _load_rules(allow)
+            except Exception as exc:  # noqa: BLE001  撤拦截失败也要接着恢复设置
+                # 拦截行没撤掉：照样恢复设置（下一轮自检按 dns_rules_mismatch 重装），只是这期间查号码可能卡顿
+                log("dns-guard: reloading rules without the dns block failed: {}".format(exc))
+    return dns_restore()
+
+
+def dns_activate(servers, device):
+    """打开保护（方案 §5.1 C 第 5 步），不取锁。返回 (是否成功, 失败代码, 细节)；失败时本函数不做恢复，
+    由调用方先把开关改回关、再 dns_deactivate（顺序见 §5.1 C.5.3）。"""
+    budget = Budget()
+    touch_status()
+    bad = dns_route_bad(servers, device)
+    if bad:
+        return False, "route", ", ".join("{} -> {}".format(ip, iface) for ip, iface in bad)
+    services = dns_services(budget)
+    if services is None:
+        return False, "set_failed", "networksetup -listallnetworkservices"
+    current = {}
+    for svc in services:
+        touch_status()
+        value = dns_get(svc)
+        if value is None:
+            return False, "set_failed", "networksetup -getdnsservers {}".format(svc)
+        current[svc] = value
+    orig = dns_orig_read()
+    if orig is None:
+        # 首次记录：已存在就不覆盖（上次没恢复就崩了时，现在的值可能是我们自己设的）
+        dns_orig_write(current)
+        log("dns-guard: saved originals {}".format(json.dumps(current, ensure_ascii=False, sort_keys=True)))
+        orig = current
+    else:
+        for svc in services:
+            dns_follow(orig, svc, current[svc], servers)
+    for svc in services:
+        if not dns_same(current[svc], servers):
+            touch_status()
+            if not dns_set(svc, servers):
+                return False, "set_failed", "networksetup -setdnsservers {}".format(svc)
+    dns_flush_cache()
+    # 别的工具（如 Clash Verge 的“DNS 设置”）可能在这几秒里把当前服务改回它的公网列表：那不算失败（见 DnsAccept）
+    accept = DnsAccept(servers, device, (load_allow() or {}).get("ips", []), budget)
+    if not dns_scutil_wait(servers, budget, accept):
+        _, used = dns_scutil_check(servers, accept)
+        return False, "scutil", "resolvers={}".format(used)
+    atomic_write(DNS_APPLIED_PATH, "", 0o600)
+    allow = load_allow()
+    if allow is not None and read_intent() == "on":
+        _load_rules(allow)   # 现在 dns_block_wanted() 为真，规则带上拦截行
+    touch_status()
+    if not dns_trial_lookup():
+        return False, "trial", DNS_TRIAL_NAME
+    log("dns-guard: on servers={}".format(servers))
+    return True, "", ""
+
+
+def dns_activate_or_rollback(servers, device):
+    """dns_activate 失败时按固定顺序收拾：先把开关改回关，再撤拦截、恢复设置。返回 None 或说明失败的 Msg。"""
+    try:
+        ok, code, detail = dns_activate(servers, device)
+    except Exception as exc:  # noqa: BLE001  任何意外都要走下面的关保护、恢复
+        ok, code, detail = False, "set_failed", str(exc)[:200]
+    if ok:
+        return None
+    log("dns-guard: trial failed step={} detail={}; restoring".format(code, detail))
+    _dns_config_disable()
+    restored = dns_deactivate()
+    log("dns-guard: {}".format("restored" if restored else "restore incomplete"))
+    DNS_RT["problem"] = code if code in ("route", "set_failed", "scutil", "clash_dns") else ""
+    return Msg("dns_failed", why=Msg("dns." + code), detail=detail)
+
+
+def dns_enforce(servers, device, budget, allow_ips=()):
+    """保护生效时的每轮维持（方案 §5.1 E）：各服务的查号台被别人改了就跟随记原值、改回（别人设的是走 Clash 的公网列表时
+    留着不改，见 DnsAccept）；设置全对而标记缺失时核对后补建。
+    只改设置，不装规则（标记补建后下一轮 check_rules 会装上拦截行）。问题写进 DNS_RT["problem"]。"""
+    bad = dns_route_bad(servers, device, budget)
+    if bad:
+        DNS_RT["problem"] = "budget" if any(iface == "budget" for _, iface in bad) else "route"
+        return
+    orig = dns_orig_read()
+    if orig is None:
+        # 首次记录只由 dns_activate 负责：这里记，就可能把别人写的内网查号台以外的状态当成原值
+        DNS_RT["problem"] = "not_activated"
+        return
+    services = dns_services(budget)
+    if services is None:
+        DNS_RT["problem"] = "budget" if not budget.ok() else "set_failed"
+        return
+    all_set, fixed, kept = True, False, 0
+    accept = DnsAccept(servers, device, allow_ips, budget)
+    if services:
+        # 起点按 10 s 一档轮换：命令异常慢、一轮只做得完前几个服务时，后面的服务也轮得到（正常几十毫秒一条，不受影响）
+        start = int(time.time() // 10) % len(services)
+        services = services[start:] + services[:start]
+    for i, svc in enumerate(services):
+        if not budget.ok():
+            DNS_RT["problem"] = "budget"
+            log("dns-guard: round budget exceeded, {} services left".format(len(services) - i))
+            all_set = False
+            break
+        current = dns_get(svc)
+        if current is None:
+            DNS_RT["problem"] = "set_failed"
+            all_set = False
+            continue
+        changed = dns_follow(orig, svc, current, servers)
+        if dns_same(current, servers):
+            continue
+        if accept.ok(current):
+            kept += 1
+            if changed:   # 只在值变了时记一次，留着不改的服务每轮都会走到这里
+                log("dns-guard: kept {} {} (public, via {})".format(svc, current, device))
+            continue
+        if not budget.ok():   # 原值已记下，改回留到下一轮
+            DNS_RT["problem"] = "budget"
+            log("dns-guard: round budget exceeded, {} services left".format(len(services) - i))
+            all_set = False
+            break
+        if dns_set(svc, servers):
+            fixed = True
+            log("dns-guard: reset {} from {}".format(svc, current))
+            DNS_RT["fixes_add"] += 1
+            DNS_RT["last_fix_at"] = int(time.time())
+            DNS_RT["last_fix_service"] = svc
+        else:
+            DNS_RT["problem"] = "set_failed"
+            all_set = False
+    DNS_RT["kept"] = kept   # 本轮留着别的程序所设公网查号台的服务数，只供状态显示
+    if fixed and budget.ok(2 * DNS_CMD_TIMEOUT_S):   # 清缓存是两条命令
+        dns_flush_cache()
+    if all_set and not os.path.exists(DNS_APPLIED_PATH) and budget.ok():
+        # dns_activate 在“设置已改”与“建标记”之间中断过：只读核对通过才补建标记，不通过就不装拦截（查询仍交给 Clash）
+        ok, used = dns_scutil_check(servers, accept)
+        if ok:
+            atomic_write(DNS_APPLIED_PATH, "", 0o600)
+            log("dns-guard: applied marker restored")
+        else:
+            DNS_RT["problem"] = "scutil"
+            log("dns-guard: scutil check failed resolvers={}".format(used))
+
+
+def dns_round(budget):
+    """自检里查号码部分（方案 §5.1 E）：生效就维持，不生效且还有没恢复的就恢复。任何异常只记日志，不影响断网开关本身。"""
+    try:
+        if dns_effective():
+            _, servers = dns_guard_config()
+            allow = load_allow() or {}
+            dns_enforce(servers, allow.get("device"), budget, allow.get("ips", []))
+        elif os.path.exists(DNS_ORIG_PATH) or os.path.exists(DNS_APPLIED_PATH):
+            if not dns_restore(budget) and not DNS_RT["problem"]:
+                DNS_RT["problem"] = "restore_pending"
+    except Exception as exc:  # noqa: BLE001  查号码部分出什么错都不能让自检中断
+        log("dns-guard: round failed: {}".format(exc))
+        DNS_RT["problem"] = DNS_RT["problem"] or "set_failed"
+
+
+def dns_manual_commands():
+    """恢复没有全部成功时给用户手工执行的命令（每个服务一行）。"""
+    import shlex
+    orig = dns_orig_read() or {}
+    return "\n".join("  sudo {} -setdnsservers {} {}".format(NETWORKSETUP, shlex.quote(svc), " ".join(ips) or "empty")
+                     for svc, ips in sorted(orig.items()))
 
 
 def _enable_pf():
@@ -1091,10 +2112,17 @@ def check_rules(allow):
     if 'anchor "com.apple/*"' not in main_rules:
         problems.append(("anchor_missing", ""))
     expected = (read_text(EXPECTED_PATH, "") or "").strip()
-    actual = len(anchor_rule_lines())
+    lines = anchor_rule_lines()
+    actual = len(lines)
     if not expected.isdigit() or int(expected) != actual:
         problems.append(("rule_count_mismatch",
                          "anchor rules {}, expected {}".format(actual, expected or "unknown")))
+    # 锚点里有没有查号码拦截行要与 dns_block_wanted 一致：标记已删（正在或已经恢复）而拦截还在，会让改回内网的
+    # 查号台被拦、周期性卡顿；不一致就走下面的重装（_load_rules 按 dns_block_wanted 重新渲染）。
+    want_block = dns_block_wanted()
+    have_block = any(ln.startswith("block return") and "port = 53" in ln for ln in lines)
+    if want_block != have_block:
+        problems.append(("dns_rules_mismatch", "dns block in anchor {}, wanted {}".format(have_block, want_block)))
     table = allow_table_count()
     if table != len(allow.get("ips", [])):
         problems.append(("table_count_mismatch", "table {}, list {}".format(table, len(allow.get("ips", [])))))
@@ -1149,7 +2177,9 @@ def write_status(**fields):
         "clash_config": clash_config_state(),
         "checked_at": int(time.time()),
     }
+    data["dns_guard"] = dns_status_field(read_status())
     atomic_write(STATUS_PATH, json.dumps(data, ensure_ascii=False) + "\n", 0o644)
+    DNS_RT["fixes_add"] = 0   # 本进程新增的改回次数已写进状态，下一份从状态里带过去，不能再加一次
     return data
 
 
@@ -1191,6 +2221,7 @@ def _plan_reload(allow_old):
     extra_text = read_extra_text()
     entries = parse_extra(extra_text)
     allow, blocked, warnings = merge_allow(nodes, excl, entries)
+    notes = allow_notes(allow, parse_node_names(text), config_notes(read_config()[0]), entries)
     old_ips = set((allow_old or {}).get("ips", []))
     new_ips = list(allow.keys())
     added = [ip for ip in new_ips if ip not in old_ips]
@@ -1198,7 +2229,8 @@ def _plan_reload(allow_old):
     old_dev = (allow_old or {}).get("device")
     print(msg("plan_head", n=len(new_ips)))
     for ip in new_ips:
-        print("  {:<16} {}{}".format(ip, source_text(allow[ip]), msg("plan_added") if ip in added else ""))
+        print(screen_text("  {:<16} {} {}{}".format(ip, pad_cell(msg("kind." + allow[ip]["kind"]), 18),
+                                                    note_text(notes[ip]), msg("plan_added") if ip in added else "")))
     for ip in removed:
         print("  {:<16} {}".format(ip, msg("plan_removed")))
     for ip, src in blocked:
@@ -1207,10 +2239,10 @@ def _plan_reload(allow_old):
               old="" if old_dev in (None, device) else msg("plan_device_old", device=old_dev)))
     for w in warnings:
         print(msg("warn", text=w))
-    data = {"ips": new_ips, "device": device, "sources": allow}
+    data = {"ips": new_ips, "device": device, "sources": allow, "notes": notes}
     changed = bool(added or removed or old_dev != device)
     # 旧格式（中文字符串）或备注改动：地址没变也要换成新来源说明（方案 §5.1 H“兼容”）
-    sources_changed = (allow_old or {}).get("sources") != allow
+    sources_changed = (allow_old or {}).get("sources") != allow or (allow_old or {}).get("notes") != notes
     return data, extra_text, changed, sources_changed
 
 
@@ -1274,6 +2306,10 @@ def cmd_on():
         if rc != 0 or load_allow() is None:
             raise KillswitchError("on_no_list")
     scan = scan_clash_child()   # 锁外读，用户在场；结果当场警告用原始值（不经防抖）
+    dns_scan = scan
+    if "dns_bad" not in scan and dns_guard_config()[0]:
+        # 子进程偶尔超时或撞上守护进程的扫描：用户在场，当场再读一次，免得因偶发读取失败把查号码保护关掉
+        dns_scan = scan_clash_inline()
     lock = acquire_user_lock()
     try:
         ensure_extra_file()
@@ -1291,11 +2327,27 @@ def cmd_on():
                 log("on failed, rolled back to off")
             raise
         log("on")
+        dns_note = None
+        enabled, servers = dns_guard_config()
+        if enabled and servers:
+            # Clash 自己查号码若问内网 / 系统查号台，打开保护后会被拦、Clash 查不到号码：不合格就关掉保护、不改设置
+            dns_note = clash_dns_problem(dns_scan)
+            if dns_note is not None:
+                log("dns-guard: clash dns rejected: {}".format(dns_note))
+                _dns_config_disable()
+                dns_deactivate()
+                DNS_RT["problem"] = "clash_dns"
+                dns_note = Msg("dns_failed", why=Msg("dns.clash_dns"), detail=dns_note)
+            else:
+                dns_note = dns_activate_or_rollback(servers, allow.get("device"))
         status = _selfcheck(scan, debounce=False)
     finally:
         lock.release()
     reason = reason_display(status["reason"], status.get("reason_detail"))
     print(msg("on_done", result=status["result"], reason=msg("paren", v=reason) if reason else ""))
+    if dns_note is not None:
+        # 断网保护本身已生效，on 仍算成功；查号码保护的失败单列一行
+        print(msg("warn", text=dns_note))
     entries = parse_extra(read_extra_text())
     unlisted, err = unlisted_from_scan(scan, allow.get("ips", []), entries)
     if unlisted or err:
@@ -1321,6 +2373,9 @@ def _off():
             pass
     log("off")
     write_status(intent="off", result="off", allow=allow_entries_safe())
+    # 开关关了 = 查号台恢复原样（拦截行已随锚点清空）；没全部恢复时下一轮自检继续，uninstall 据 dns-orig.json 拦下
+    dns_restore()
+    update_status_dns()
     return flush_rc == 0 and not anchor_rule_lines()
 
 
@@ -1336,7 +2391,15 @@ def cmd_off():
 
 
 def _selfcheck(scan, debounce):
-    """自检主体（§5.1 自检），不取锁。scan 为本次 2b 的扫描结果（意图为 off 时可为 None）。返回写出的状态。"""
+    """自检主体，不取锁：先按原逻辑核规则并写状态（checked_at 按时刷新），再在 DNS_ROUND_BUDGET_S 内做查号码保护的
+    维持或恢复，最后只补写状态的 dns_guard 字段。查号码部分不改变 result。返回最终写出的状态。"""
+    status = _selfcheck_rules(scan, debounce)
+    dns_round(Budget(DNS_ROUND_BUDGET_S))
+    return update_status_dns() or status
+
+
+def _selfcheck_rules(scan, debounce):
+    """自检的规则部分（§5.1 自检），不取锁。scan 为本次 2b 的扫描结果（意图为 off 时可为 None）。返回写出的状态。"""
     intent = read_intent()
     if intent != "on":
         if anchor_rule_lines():
@@ -1418,6 +2481,9 @@ def cmd_uninstall():
         if not flushed:
             # 规则还在却把工具删了，就只剩应急命令能恢复网络；宁可停在这里让用户看到。
             raise KillswitchError("uninstall_flush", anchor=ANCHOR)
+        if os.path.exists(DNS_ORIG_PATH):
+            # 删了 dns-orig.json 就再也不知道各服务原来的查号台；不删任何文件，给出手工恢复命令
+            raise KillswitchError("dns_restore_incomplete", cmds=dns_manual_commands())
     for path in (PLIST_PATH, STATUS_PATH):
         try:
             os.unlink(path)
@@ -1615,13 +2681,17 @@ def _lookup_user(user):
 
 
 def cmd_config(args):
-    """config 子命令：show / set-clash-user / own-server add|remove / set-lang。写入都在锁内、只改自己的字段。"""
+    """config 子命令：show / set-clash-user / own-server add|remove / note / set-lang / dns-guard on|off。写入都在锁内、只改自己的字段。"""
     if args == ["show"]:
         cfg, state = read_config()
-        print(json.dumps(cfg, ensure_ascii=False, indent=1, sort_keys=True))
+        print(screen_text(json.dumps(cfg, ensure_ascii=False, indent=1, sort_keys=True)))
         print("clash_config: {}".format(clash_config_state(cfg, state)))
         return 0
     ensure_state_dir()
+    if args[:2] == ["dns-guard", "on"]:
+        return cmd_dns_guard_on(args[2:])
+    if args == ["dns-guard", "off"]:
+        return cmd_dns_guard_off()
     if len(args) == 2 and args[0] == "set-clash-user":
         user = args[1]
         if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$", user):
@@ -1639,9 +2709,13 @@ def cmd_config(args):
             cfg.update({"clash_user": user, "clash_uid": uid, "clash_yaml": path})
         hint = msg("config_clash_hint", cmd=ROOT_CMD)
         log_line = "config set-clash-user {} uid={}".format(user, uid)
-    elif len(args) == 3 and args[0] == "own-server" and args[1] in ("add", "remove"):
+    elif args[:1] == ["own-server"] and ((len(args) >= 3 and args[1] == "add")
+                                         or (len(args) == 3 and args[1] == "remove")):
         ip = validate_own_server(args[2])
         adding = args[1] == "add"
+        note = _note_args(args[3:])
+        if note and _is_ip(note.split()[0]):
+            raise KillswitchError("config_usage")   # add IP1 IP2：当成说明会悄悄少加一台
 
         def change(cfg):
             current = [str(x) for x in (cfg.get("own_servers") or []) if isinstance(x, str)]
@@ -1650,8 +2724,18 @@ def cmd_config(args):
             if not adding and ip not in current:
                 raise KillswitchError("own_missing", ip=ip)
             cfg["own_servers"] = current + [ip] if adding else [x for x in current if x != ip]
-        hint = msg("config_own_hint")
+            if note:
+                set_note(cfg, ip, note)
+        hint = msg("config_own_hint") + ("\n" + msg("config_note_hint", cmd=ROOT_CMD) if note else "")
         log_line = "config own-server {} {}".format(args[1], ip)
+    elif len(args) >= 2 and args[0] == "note":
+        ip = validate_own_server(args[1])
+        note = _note_args(args[2:])
+
+        def change(cfg):
+            set_note(cfg, ip, note)
+        hint = msg("config_note_hint", cmd=ROOT_CMD)
+        log_line = "config note {} {}".format(ip, "set" if note else "removed")
     elif len(args) == 2 and args[0] == "set-lang" and args[1] in ("en", "zh"):
         def change(cfg):
             cfg["lang"] = args[1]
@@ -1663,7 +2747,7 @@ def cmd_config(args):
     try:
         before, _ = read_config()
         after = _update_config(change)
-        # 记下改动前后的全文（只有用户名、uid、路径、自有服务器地址与语言，不含机密），出问题时能对照回退
+        # 记下改动前后的全文（用户名、uid、路径、自有服务器地址、说明与语言；手册写明说明里不要写密码），出问题时能对照回退
         log("{} before={} after={}".format(log_line, json.dumps(before, sort_keys=True),
                                            json.dumps(after, sort_keys=True)))
     finally:
@@ -1673,6 +2757,108 @@ def cmd_config(args):
     print(msg("config_saved"))
     if hint:
         print(hint)
+    return 0
+
+
+def cmd_dns_guard_on(ips):
+    """config dns-guard on [IP…]（方案 §5.1 C）：校验地址与 Clash dns 段 → 锁内写设置 → 断网开关开着就打开并试运行，
+    失败自动关掉保护、恢复原设置（退出码 1）；开关关着只保存。"""
+    cfg, _ = read_config()
+    if not ips:
+        dg = cfg.get("dns_guard") if isinstance(cfg.get("dns_guard"), dict) else {}
+        ips = [str(x) for x in dg.get("servers", [])] if isinstance(dg.get("servers"), list) else []
+    try:
+        allow_ips = (load_allow() or {}).get("ips", [])
+    except ValueError:
+        allow_ips = []
+    servers = validate_dns_servers(ips, allow_ips)
+    problem = clash_dns_problem(scan_clash_inline())   # 用户在场，当场读（与 reload 同）
+    if problem is not None:
+        log("dns-guard: clash dns rejected: {}".format(problem))
+        raise KillswitchError(problem.code, **problem.args)   # 什么都没改，直接报原因
+    lock = acquire_user_lock()
+    try:
+        before, _ = read_config()
+        old_enabled, old_servers = dns_guard_config(before)
+        if old_enabled and old_servers != servers and os.path.exists(DNS_ORIG_PATH):
+            # 换地址：先按旧地址完整恢复，再按新地址重新记原值、设置。直接改会把旧地址当成“外部写入”记成原值。
+            if not dns_deactivate():
+                raise KillswitchError("dns_restore_incomplete", cmds=dns_manual_commands())
+
+        def change(c):
+            c["dns_guard"] = {"enabled": True, "servers": servers}
+        after = _update_config(change)
+        log("config dns-guard on before={} after={}".format(json.dumps(before, sort_keys=True),
+                                                            json.dumps(after, sort_keys=True)))
+        if read_intent() != "on":
+            update_status_dns()
+            print(msg("dns_saved_later"))
+            return 0
+        failure = dns_activate_or_rollback(servers, (load_allow() or {}).get("device"))
+        update_status_dns()
+        if failure is not None:
+            print(msg("failed", err=failure), file=sys.stderr)
+            if os.path.exists(DNS_ORIG_PATH):
+                print(msg("dns_restore_incomplete", cmds=dns_manual_commands()), file=sys.stderr)
+            return 1
+    finally:
+        lock.release()
+    print(msg("dns_on_done", servers=", ".join(servers)))
+    return 0
+
+
+def cmd_dns_guard_off():
+    """config dns-guard off（方案 §5.1 G）：锁内把开关改为关（保留地址），再撤拦截、恢复各服务的查号台。"""
+    lock = acquire_user_lock()
+    try:
+        _dns_config_disable()
+        restored = dns_deactivate()
+        update_status_dns()
+    finally:
+        lock.release()
+    if not restored:
+        raise KillswitchError("dns_restore_incomplete", cmds=dns_manual_commands())
+    print(msg("dns_off_done"))
+    return 0
+
+
+def cmd_rollback():
+    """rollback（方案 §5.1 I）：先关查号码保护、恢复查号台，再把安装目录里的 .prev 原子换成正式程序，重启守护进程。
+    任何前置条件不满足都不做改动。拦截行已撤时锚点规则与旧版逐字相同，旧版按条数核对不会误判。"""
+    ensure_state_dir()
+    prev = read_bytes(PREV_PATH)
+    if prev is None:
+        raise KillswitchError("rollback_no_prev", path=PREV_PATH)
+    try:
+        compile(prev, PREV_PATH, "exec")   # 本进程就是命令行工具的 python3 -I，编译检查等价于用它跑一遍语法
+    except (SyntaxError, ValueError) as exc:
+        raise KillswitchError("rollback_prev_bad", path=PREV_PATH, err=str(exc)[:200])
+    lock = acquire_user_lock()
+    try:
+        _dns_config_disable()
+        dns_deactivate()
+        update_status_dns()
+        if os.path.exists(DNS_ORIG_PATH):
+            raise KillswitchError("dns_restore_incomplete", cmds=dns_manual_commands())
+        if read_intent() == "on" and any(ln.startswith("block return") and "port = 53" in ln
+                                         for ln in anchor_rule_lines()):
+            # 旧版只按条数核对规则、认不出拦截行：带着它退回，查号台改回内网后会一直被拦、周期性卡顿
+            raise KillswitchError("rollback_block_left")
+        current = read_bytes(ROOT_CMD)
+        if current is not None:
+            atomic_write(NEXT_PATH, current, 0o755)
+        atomic_write(ROOT_CMD, prev, 0o755)   # 同目录临时文件 + rename：任何时刻 ROOT_CMD 都是完整的一版
+        log("rollback: replaced with killswitch-root.prev")
+    finally:
+        lock.release()
+    # 守护进程是 StartInterval 10 s 的定时任务、每次都重新读程序文件：kickstart 只是让旧版早几秒接手，不是必需的。
+    # 它可能等不到返回（本机实测超时一次，旧版照样在下一次定时运行时接手），所以失败只记日志、不报错。
+    rc, out = run([LAUNCHCTL, "kickstart", "-k", "system/" + LAUNCHD_LABEL])
+    if rc == -1:
+        log("rollback: kickstart timed out; the next scheduled run (within 10 s) uses the replaced program")
+    elif rc != 0:
+        log("rollback: kickstart rc={}: {}".format(rc, out.strip()[:200]))
+    print(msg("rollback_done", next=NEXT_PATH))
     return 0
 
 
@@ -1695,7 +2881,7 @@ def main(argv):
         print(msg("must_root"), file=sys.stderr)
         return 1
     handlers = {"on": cmd_on, "off": cmd_off, "reload": cmd_reload, "selfcheck": cmd_selfcheck,
-                "uninstall": cmd_uninstall, "adopt-legacy": cmd_adopt_legacy}
+                "uninstall": cmd_uninstall, "adopt-legacy": cmd_adopt_legacy, "rollback": cmd_rollback}
     try:
         if cmd == "allow-extra":
             return cmd_allow_extra(argv[1:])

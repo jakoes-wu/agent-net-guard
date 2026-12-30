@@ -88,6 +88,13 @@ done
 
 if [ -e "${DEST}" ]; then check_owner "${DEST}"; else /bin/mkdir -m 755 "${DEST}"; fi
 
+# 留一份上一版（内容不同才留）：新版出问题时 killswitch-root rollback 或手册里的手工步骤据此退回。
+if [ -f "${DEST}/killswitch-root" ] && ! /usr/bin/cmp -s "${STAGING}/killswitch-root" "${DEST}/killswitch-root"; then
+  /bin/cat "${DEST}/killswitch-root" > "${DEST}/killswitch-root.prev"
+  /usr/sbin/chown root:wheel "${DEST}/killswitch-root.prev"; /bin/chmod 755 "${DEST}/killswitch-root.prev"
+  /bin/chmod -N "${DEST}/killswitch-root.prev"
+fi
+
 # 用 cat 新建正式文件：不保留暂存文件的元数据（访问控制列表、属主）。
 /bin/cat "${STAGING}/killswitch-root" > "${DEST}/killswitch-root"
 /usr/sbin/chown root:wheel "${DEST}/killswitch-root"; /bin/chmod 755 "${DEST}/killswitch-root"; /bin/chmod -N "${DEST}/killswitch-root"

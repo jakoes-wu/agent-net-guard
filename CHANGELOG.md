@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Killswitch DNS guard, off by default and active only while the killswitch is on:
+  `sudo killswitch-root config dns-guard on IP…` sets every network service's DNS servers to the given public IPv4
+  addresses (answered by Clash through the TUN) and blocks DNS queries to LAN and link-local DNS servers, which the
+  killswitch otherwise allows. Turning it on checks the Clash dns section, the route of the addresses, the system
+  resolver configuration and one real lookup, and restores everything if a step fails. The daemon changes the DNS
+  servers back within 10 seconds when a VPN client rewrites them and keeps the rewritten value as the new original
+  (a list of public DNS servers routed through Clash, such as the one Clash Verge's DNS setting keeps writing, is
+  kept as it is instead of being changed back every 10 seconds);
+  `config dns-guard off`, `off`, `rollback` and `uninstall` restore the originals. `clash-killswitch status` shows a
+  DNS guard line.
+- `sudo killswitch-root rollback`: turns the DNS guard off, then goes back to the previously installed program
+  (`install-root.sh` keeps it as `killswitch-root.prev` when upgrading).
+- `clash-killswitch list` and `killswitch-root reload` show a note for every allowed address. Clash nodes get their
+  names from the Clash config; `sudo killswitch-root config note IP NOTE` sets a note for any address and
+  `config own-server add IP NOTE` sets one while adding a server. Notes are kept in a separate `notes` field of the
+  settings file, so `own_servers` stays readable by running watchdogs and older versions. After upgrading, run
+  `sudo killswitch-root reload` once to fill the column.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

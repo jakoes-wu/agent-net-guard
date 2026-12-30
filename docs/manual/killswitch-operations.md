@@ -21,7 +21,7 @@ KS=/usr/local/libexec/clash-killswitch/killswitch-root
 | 要做的事 | 命令 | 要 sudo |
 | ---- | ---- | ---- |
 | 看状态 | `clash-killswitch status` | 否 |
-| 看放行名单（地址与来源） | `clash-killswitch list` | 否 |
+| 看放行名单（地址、来源与说明） | `clash-killswitch list` | 否 |
 | 打开 | `sudo $KS on` | 是 |
 | 关闭（临时停用） | `sudo $KS off` | 是 |
 | 刷新放行名单 | `sudo $KS reload`，看完差异后输入 `yes` | 是 |
@@ -35,7 +35,11 @@ KS=/usr/local/libexec/clash-killswitch/killswitch-root
 | 应急清空规则 | `sudo pfctl -a com.apple/clash-killswitch -F all` | 是 |
 | 查看设置 | `sudo $KS config show` | 是 |
 | 指定 Clash 用户 | `sudo $KS config set-clash-user <用户名>` | 是 |
-| 允许受守护的程序直连自有服务器 | `sudo $KS config own-server add <IP>`（或 `remove`） | 是 |
+| 允许受守护的程序直连自有服务器 | `sudo $KS config own-server add <IP> [说明]`（或 `remove <IP>`） | 是 |
+| 给名单里的地址写说明 | `sudo $KS config note <IP> <说明>`（不给说明则删除），再 `reload` | 是 |
+| 打开查号码保护 | `sudo $KS config dns-guard on <IP> [<IP>…]`（不给 IP 用上次保存的） | 是 |
+| 关闭查号码保护 | `sudo $KS config dns-guard off` | 是 |
+| 退回安装的上一版 | `sudo $KS rollback` | 是 |
 | 卸载 | `sudo $KS uninstall` | 是 |
 | 帮助 | `$KS -h`、`clash-killswitch -h` | 否 |
 
@@ -67,6 +71,36 @@ clash-killswitch status
   - `Clash 里不在放行名单的地址：…`：Clash 用到了名单外的地址，开关打开时这些地址连不上，要 `reload`（见第 5 节）；
   - `读 Clash 配置：…`：Clash 配置读不了或有不支持的写法（见第 8 节）；
   - `额外名单改了还没 reload`：改了额外名单还没生效，运行 `reload`。
+- **查号码保护**：`关`、`开，等断网开关打开后生效`、`开，查号码改问 …（由 Clash 回答）`，或 `未知（旧版 root 程序）`（开关程序是 0.3.0 及以前的版本）。后面可能跟“N 个服务用着别的程序设的公网查号台”（这些查询同样由 Clash 回答，见 3.1）、“已改回 N 次”（别的程序改了查号台、被改了回来）和“问题：…”（见 3.1）。
+
+### 3.1 查号码保护
+
+断网开关只拦公网，内网地址一律放行。系统查号码（DNS）用的是网络服务上的查号台：公司 VPN、热点、路由器下发的通常是内网地址，查询走 VPN 或物理网卡，不经 Clash，查号台再替您问公网，目标网站的域名服务器看到的是这些查号台的出口。
+
+打开查号码保护后：
+
+- 各网络服务的查号台都设成您给的公网地址（最多 4 个，不能在放行名单里）。发往公网地址的查询进 Clash 的 TUN，由 Clash 回答。
+- 发往内网 / 链路本地查号台 53 端口的查询被拦下（兜底）。
+- 每 10 秒检查一次：VPN 客户端等改了查号台，就把它写入的值记成新的“原设置”，再改回来。
+- 别的程序设的是公网查号台、而且走 Clash 的网卡时（例如 Clash Verge 的“DNS 设置”开关打开后，它会一直把当前网络的查号台设成自己的公网列表），这些查询照样由 Clash 回答，保护就不改回，只记成“原设置”，免得两边每 10 秒来回改。混了内网地址、或留空交给路由器分配的，照样改回。
+- 关闭保护、关闭断网开关、退回上一版、卸载时，各服务恢复成原设置（VPN 连着时就是 VPN 想要的设置）。
+
+只有两个开关都开着时才起作用；默认关。打开时会先检查：Clash 的 dns 段不能用内网地址、`system`、`dhcp://`（否则 Clash 自己也查不到）；这些地址的路由必须走 Clash 网卡。然后改设置、核对系统真的只用这几个查号台、实际查一次号码。任一步不通过就自动恢复原设置、把保护关掉，并说明原因。
+
+```sh
+sudo $KS config dns-guard on 203.0.113.53 198.51.100.53
+sudo $KS config dns-guard off
+```
+
+状态里“问题：…”的含义：
+
+- `查号台不走 Clash 网卡`：TUN 没开或这些地址被排除在 TUN 外，本轮不改设置。
+- `尚未打开`：设置里开着，但还没成功打开过（例如断网开关打开时 Clash 的 dns 段不合格），运行一次 `config dns-guard on`。
+- `系统仍在用别的查号台`：设置改好了，但系统解析配置里还有别的查号台（例如 IPv6 路由器下发的），没装拦截规则；`config dns-guard off` 关掉，或换网络后重新 `on`。
+- `有服务的查号台还没恢复`：关闭后恢复没全部成功，守护进程每 10 秒重试。
+- `本轮没做完，下一轮继续`：网络命令异常慢，剩下的服务下一轮再查。
+
+Clash 挂掉时查不到号码（报“找不到主机”），与断网开关本身的效果一致，不会外泄。
 
 ## 4. 临时关闭与重新打开
 
@@ -108,11 +142,16 @@ clash-killswitch list
 ```text
 开关设定：打开（名单生效中）
 放行名单（2 条，截至 2026-12-13 08:00:00）：
-  198.51.100.40    节点
-  192.0.2.221      额外名单：VPN 服务器（……）
+  地址             来源               说明
+  198.51.100.40    Clash 节点         中转机；2 个节点共用：node-a, node-b
+  192.0.2.221      额外名单           VPN 服务器（……）
 ```
 
-- 来源为“节点”（Clash 节点）、“Clash 直连”（Clash 直连名单）或“额外名单：<备注>”。
+- 来源为“Clash 节点”“Clash 直连名单”或“额外名单”。
+- 说明由两部分组成：您写的说明在前；节点地址后面自动带上 Clash 配置里的节点名（“节点名：…”或“N 个节点共用：…”，过长会截断）。
+- 节点名来自 Clash 配置，您账号下的任何程序都能改，**不能当作核对依据**；认地址，不认名字。
+- “无说明”：还没写，按 5.5 补。
+- 末尾提示“还没有说明：开关程序升级后运行一次 … reload”：升级后还没 `reload` 过，或 root 程序是旧版。
 - 开关关着时首行为“关闭（名单未生效）”：列出的是下次 `on` 时会用的名单。
 - 设定为打开但自检没过时，第二行会提示“注意：自检结果为 broken（原因）”，这时名单不一定在生效，按第 8 节处理。
 - 名单由守护进程每 10 秒写一次，`reload` 后最多 10 秒才反映出来。
@@ -156,12 +195,27 @@ sudo $KS reload    # 核对新增 / 删除的地址，确认是自己换的节�
 
 ### 5.4 reload 输出怎么看
 
-- `放行名单（N 条）：` 下面每行是“地址 来源”，来源为“节点”“Clash 直连”或“额外名单：<备注>”；
+- `放行名单（N 条）：` 下面每行是“地址 来源 说明”，含义同 5.0；
 - `← 新增`、`← 删除`：与当前生效名单相比的变化；
 - `被停用条目挡掉`：Clash 里有这个地址，但被额外名单停用了；
 - `警告：停用条目 … 是当前 Clash 节点地址`：开关打开时这个节点连不上；
+- `名单地址没变，来源说明已更新（未重装规则）。`：只有说明或节点名变了，不用输 `yes`；
 - `名单没有变化。`：不用确认，直接结束；
 - 输入 `yes` 以外的内容输出“未更新。”，什么都不改。
+
+### 5.5 给地址写说明
+
+```sh
+sudo $KS config note 192.0.2.221 VPN 服务器（谁的、做什么用）
+sudo $KS reload        # 只改了说明时不用输 yes，约 10 秒后 clash-killswitch list 显示
+```
+
+- 任何来源的地址都能写；再写一次就是覆盖，不给说明（`config note <IP>`）就是删除。改完要再 `reload` 一次，没有持续提醒。
+- 说明只用于显示，不会多放行任何地址，也不会让受守护的程序多直连任何地址。
+- 登记自有服务器时可以一起写：`config own-server add <IP> <说明>`。地址已经登记过会报错、说明也不会写进去，这时用 `config note`。移除自有服务器不会删掉它的说明。
+- 额外名单的备注照样显示；同一地址又用 `config note` 写了说明时，显示后者。
+- 每条最多 120 个字，最多 64 条。设置文件、状态文件和日志本机所有用户都能读，**不要写密码**。
+- 地址不在放行名单里（例如输错了一位）时也能保存，但 `list` 里看不到；全部说明用 `sudo $KS config show` 查看。
 
 ## 6. 应急：网络被拦得用不了
 
@@ -182,7 +236,25 @@ sudo $KS reload    # 核对新增 / 删除的地址，确认是自己换的节�
 
    网络恢复后，按第 9 节重新安装（重装会重新加载守护进程）。
 3. **最后手段**：`sudo pfctl -d` 关掉整个系统防火墙。守护进程活着时同样会在 10 秒内重新打开它，要配合上一步。
-4. **升级接管失败、0.1.0 旧版仍在拦**：旧版用的是旧名字，上面两条换成
+4. **查号码出问题**（打开查号码保护后查不到号码）：`sudo $KS config dns-guard off`，各服务恢复原设置、拦截撤掉。
+5. **新版有问题，退回上一版**：`sudo $KS rollback`。它先关查号码保护、恢复查号台、撤掉拦截规则（撤不掉就停下：等约 10 秒让守护进程撤掉，或运行 `sudo $KS reload`，再重新 `rollback`；不要 `off`，那会让整机暂时没有断网保护），再把安装时留下的上一版换回来、重启守护进程；当前版另存为 `killswitch-root.next`，要换回时同样用下面的手工步骤（把 `.prev` 换成 `.next`）。
+6. **新版程序跑不起来、`rollback` 也用不了**：逐条执行（全程断网保护不中断）：
+
+   ```sh
+   D=/usr/local/libexec/clash-killswitch
+   S="/Library/Application Support/clash-killswitch/state"
+   sudo launchctl bootout system/io.github.jakoes-wu.clash-killswitch
+   sudo cp $D/killswitch-root.prev $D/killswitch-root
+   sudo cat "$S/intent"                      # 是 on 才执行下一行
+   sudo $D/killswitch-root on                # 旧版重新装规则（不带查号码拦截），替换期间不断网
+   sudo cat "$S/dns-orig.json"               # 有这个文件才执行下面两行，按其中每个服务逐条恢复
+   sudo networksetup -setdnsservers '<服务名>' <原来的地址，或 empty>
+   sudo rm -f "$S/dns-orig.json" "$S/dns-applied"
+   sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.jakoes-wu.clash-killswitch.plist
+   ```
+
+   手工退回不改设置文件：以后再升级时，下一次 `on` 会重新打开查号码保护（含试运行）；不想要就先 `config dns-guard off`。
+7. **升级接管失败、0.1.0 旧版仍在拦**：旧版用的是旧名字，第 2 条里的两条命令换成
    `sudo pfctl -a com.apple/claude-killswitch -F all` 与 `sudo launchctl bootout system/com.claude.killswitch`。
 
 ## 7. 日志与排查
@@ -193,6 +265,7 @@ sudo $KS reload    # 核对新增 / 删除的地址，确认是自己换的节�
   - `event=killswitch_notice`：名单外地址、读 Clash 配置出错，只提醒、不暂停；通知前缀“整机断网开关提醒：”。
   - 已经在跑的老会话用的是旧看门狗，没有这两类提醒；新开的会话才有。
 - 拦截计数：`sudo pfctl -a com.apple/clash-killswitch -vs rules`。最后两条 `block drop out quick inet all` / `inet6 all` 的 Packets 增长，说明有流量被拦了；第一条（发往 198.51.100.1 端口 9）是自检探针，每 10 秒加一。
+- 查号码保护：开关日志里 `dns-guard:` 开头的行（打开、试运行、改回、恢复、失败原因），退回上一版是 `rollback:`。查号码拦截规则是锚点里 `block return … port = 53` 那几条，它们的 Packets 正常应长期为 0，增长说明有程序直接问内网查号台。
 - 守护进程状态：`sudo launchctl print system/io.github.jakoes-wu.clash-killswitch | head`。
 
 ## 8. 常见问题
@@ -285,8 +358,11 @@ exit
 - `/usr/local/libexec` 不存在时，先运行 `/usr/bin/sudo /bin/mkdir -m 755 /usr/local/libexec`。
 - 安装脚本只从暂存目录复制，装完会删掉暂存目录；重装时守护进程先停再起。设置文件
   `/Library/Application Support/clash-killswitch/config.json` 重装时保留。
+- 从 0.3.0 及以前的版本升级后运行一次 `sudo $KS reload`，放行名单才有说明列；地址没变时不用输 `yes`，也不重装规则。
 - 安装不改变开关状态：原来开着的，重装后守护进程会按“打开”装回规则；首次安装后要自己 `on`。
 - 包装脚本、看门狗和只读状态命令由普通用户用 `agent-net-guard-setup install-shim` 安装，用 `install-shim --check` 核对。
+- 升级时安装脚本把原来的程序存成 `/usr/local/libexec/clash-killswitch/killswitch-root.prev`（内容不同才存），`rollback` 和第 6 节的手工退回都用它。
+- 卸载会先恢复查号台；没能全部恢复时停下，打印每个服务的手工恢复命令，不删任何文件。
 
 ### 9.1 从 0.1.0（claude-net-guard）升级
 
@@ -321,7 +397,10 @@ sudo /usr/local/libexec/clash-killswitch/killswitch-root uninstall
 | `/Library/Application Support/clash-killswitch/state/` | 开关设定（文件 `intent`）、放行名单 `allow.json`、额外名单 `allow-extra.conf` | root（目录 700，只用命令改） |
 | `/var/run/clash-killswitch.status` | 状态与放行名单，`clash-killswitch status` / `list` 读它 | root 写，所有人可读 |
 | `/var/log/clash-killswitch.log` | 开关日志 | root 写，所有人可读 |
-| `/Library/Application Support/clash-killswitch/config.json` | 设置：Clash 用户、自有服务器、语言 | root（只用 `config` 子命令改） |
+| `/Library/Application Support/clash-killswitch/config.json` | 设置：Clash 用户、自有服务器、地址说明（`notes`）、语言、查号码保护（`dns_guard`） | root（只用 `config` 子命令改） |
+| `/Library/Application Support/clash-killswitch/state/dns-orig.json` | 查号码保护打开前各网络服务的查号台（全部恢复后删除） | root |
+| `/Library/Application Support/clash-killswitch/state/dns-applied` | 标记：查号台已改好并核对过（有它才装拦截规则） | root |
+| `/usr/local/libexec/clash-killswitch/killswitch-root.prev`、`.next` | 上一版程序（升级时留）、退回前的当前版（`rollback` 时留） | root |
 | `clash-killswitch` | 只读状态命令（pipx 装的入口，或 `install-shim` 复制的副本） | 普通用户 |
 
 0.1.0（claude-net-guard）用的旧名字，升级接管后都会删掉（旧日志除外）：

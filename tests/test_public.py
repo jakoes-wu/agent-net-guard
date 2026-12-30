@@ -293,6 +293,26 @@ class P4bScanAndStatus(KsConfigCase):
                              "en")
         self.assertIn("not configured, run sudo", out)
 
+    def test_status_dns_guard_line(self):
+        # 查号码保护一行（方案 feature-dns-guard.md §5.2）：旧版 root 程序没有该字段时显示“未知”，不能当成“关”
+        base = {"intent": "on", "result": "ok", "checked_at": 0, "clash_config": "ok"}
+        self.assertIn("DNS guard: unknown (the killswitch program is an older version)",
+                      run_status_cmd("status", base, "en"))
+        self.assertIn("查号码保护：未知（旧版 root 程序）", run_status_cmd("status", base, "zh"))
+        off = dict(base, dns_guard={"enabled": False, "effective": False, "applied": False, "servers": [],
+                                    "problem": "", "fixes": 0})
+        self.assertIn("DNS guard: off", run_status_cmd("status", off, "en"))
+        on = dict(base, dns_guard={"enabled": True, "effective": True, "applied": True,
+                                   "servers": ["203.0.113.53"], "problem": "route", "fixes": 2,
+                                   "last_fix_at": 0, "last_fix_service": "Wi-Fi"})
+        out = run_status_cmd("status", on, "zh")
+        self.assertIn("开，查号码改问 203.0.113.53（由 Clash 回答）", out)
+        self.assertIn("已改回 2 次，最近一次 Wi-Fi", out)
+        self.assertIn("问题：查号台不走 Clash 网卡", out)
+        self.assertNotIn("别的程序设的公网查号台", out)
+        kept = dict(on, dns_guard=dict(on["dns_guard"], kept=1))
+        self.assertIn("；1 个服务用着别的程序设的公网查号台（同样由 Clash 回答）", run_status_cmd("status", kept, "zh"))
+
 
 class P5ReloadNotConfigured(KsConfigCase):
     def test_reload_refused(self):
@@ -1259,6 +1279,169 @@ class CheckPublicScan(TmpCase):
     def test_version_strings_and_doc_addresses_pass(self):
         proc = self.scan("version 1.2.3.4.5\nsee 203.0.113.9.\nbuild 5.6.7.8.9.10.11.12\n")
         self.assertEqual(proc.returncode, 0, proc.stdout)
+
+
+# ———————————————————————— 放行名单的说明（方案 feature-allow-notes.md §8 第 3、4、5、7 条）————————————————————————
+
+@mock.patch.object(ks, "ipaddress", DOC_IPADDRESS)
+class N3ConfigNote(KsConfigCase):
+    def seed(self, **extra):
+        os.makedirs(ks.CONFIG_DIR, exist_ok=True)
+        with open(ks.CONFIG_PATH, "w") as fh:
+            json.dump(dict({"own_servers": ["203.0.113.10"], "future_field": 1,
+                            "dns_guard": {"enabled": True, "servers": ["203.0.113.53"]}}, **extra), fh)
+
+    def refused(self, code, *args):
+        before = open(ks.CONFIG_PATH).read()
+        with self.assertRaises(ks.KillswitchError) as ctx:
+            ks.cmd_config(list(args))
+        self.assertEqual(ctx.exception.code, code, args)
+        self.assertEqual(open(ks.CONFIG_PATH).read(), before, args)
+
+    def test_set_replace_delete(self):
+        self.seed()
+        base = self.config()
+        lines = []
+        ks.log = lines.append   # tearDown 会还原
+        rc, out, _ = capture(ks.cmd_config, ["note", "198.51.100.40", "中转机", "A"])
+        self.assertEqual(rc, 0)
+        self.assertIn("reload", out)
+        self.assertEqual(self.config(), dict(base, notes={"198.51.100.40": "中转机 A"}))   # 其它字段原样
+        capture(ks.cmd_config, ["note", "198.51.100.40", "新说明"])
+        self.assertEqual(self.config()["notes"], {"198.51.100.40": "新说明"})
+        capture(ks.cmd_config, ["note", "198.51.100.40"])
+        self.assertEqual(self.config(), dict(base, notes={}))
+        self.assertEqual([re.sub(r" before=.* after=.*", "", l) for l in lines],
+                         ["config note 198.51.100.40 " + w for w in ("set", "set", "removed")])
+        self.refused("note_missing", "note", "198.51.100.40")
+
+    def test_refused_without_writing(self):
+        self.seed(notes={"192.0.2.{}".format(i + 1): "x" for i in range(ks.NOTES_MAX)})
+        self.refused("own_ip_bad", "note", "10.0.0.0", "x")
+        self.refused("own_ip_bad", "note", "example.com", "x")
+        self.refused("note_too_long", "note", "192.0.2.1", "长" * (ks.NOTE_MAX_CHARS + 1))
+        self.refused("note_unprintable", "note", "192.0.2.1", "a\nb")
+        self.refused("config_usage", "note", "192.0.2.1", " ")     # 空变量不能变成删除
+        self.refused("config_usage", "note")
+        self.refused("notes_too_many", "note", "203.0.113.4", "x")
+        self.refused("notes_too_many", "own-server", "add", "203.0.113.4", "x")
+        capture(ks.cmd_config, ["note", "192.0.2.1", "满了也能改"])
+        self.assertEqual(self.config()["notes"]["192.0.2.1"], "满了也能改")
+
+    def test_own_server_with_note(self):
+        self.seed()
+        capture(ks.cmd_config, ["own-server", "add", "203.0.113.11", "网站", "服务器"])
+        cfg = self.config()
+        self.assertEqual(cfg["own_servers"], ["203.0.113.10", "203.0.113.11"])   # 必须仍是纯地址
+        self.assertEqual(cfg["notes"], {"203.0.113.11": "网站 服务器"})
+        ips, state = guard.load_own_servers(ks.CONFIG_PATH, os.getuid())
+        self.assertEqual((state, len(ips)), ("ok", 2))
+        capture(ks.cmd_config, ["own-server", "remove", "203.0.113.11"])
+        capture(ks.cmd_config, ["own-server", "add", "203.0.113.11"])
+        self.assertEqual(self.config()["notes"], {"203.0.113.11": "网站 服务器"})
+        self.refused("own_exists", "own-server", "add", "203.0.113.11", "别的说明")
+        self.refused("config_usage", "own-server", "add", "203.0.113.12", "203.0.113.13")
+        self.refused("config_usage", "own-server", "add", "203.0.113.12", "")
+        self.refused("config_usage", "own-server", "remove", "203.0.113.11", "x")
+
+    def test_bad_notes_field(self):
+        self.seed(notes=["不是字典"])
+        self.assertEqual(ks.config_notes(self.config()), {})
+        self.assertEqual(ks.config_notes({"notes": {"203.0.113.4": 1, "203.0.113.5": "x", "203.0.113.6": "\ud800x",
+                                                     "203.0.113.7": "a\x1b[2J"}}), {"203.0.113.5": "x"})
+        capture(ks.cmd_config, ["note", "203.0.113.4", "x"])
+        self.assertEqual(self.config()["notes"], {"203.0.113.4": "x"})
+
+
+def ascii_stdout():
+    return io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+
+
+class N5ReloadNotes(P12ReloadSourcesOnly):
+    YAML = ("proxies:\n  - name: 节点a\n    server: 198.51.100.87\n  - name: b\n    server: 198.51.100.87\n"
+            "tun:\n  device: utun9\n  route-exclude-address:\n  - 203.0.113.10\n")
+    IPS = ["198.51.100.87", "203.0.113.10"]
+
+    def test_old_sources_rewritten_without_prompt(self):
+        """0.3.0 留下的 allow.json（没有 notes）：地址没变就不问 yes、不重装规则，只补上说明。"""
+        with open(ks.ALLOW_PATH, "w") as fh:
+            json.dump({"ips": self.IPS, "device": "utun9", "sources": {
+                "198.51.100.87": {"kind": "node", "note": ""}, "203.0.113.10": {"kind": "clash_direct", "note": ""}}}, fh)
+        with mock.patch("builtins.input", side_effect=AssertionError("不应询问 yes")):
+            _, out, _ = capture(ks.cmd_reload)
+            self.assertIn("Only the source notes changed", out)
+            self.assertIn("shared by 2 nodes: 节点a, b", out)
+            self.assertRegex(out, r"203\.0\.113\.10 +Clash direct list +no note")
+            self.assertIn("has not changed", capture(ks.cmd_reload)[1])
+            os.makedirs(ks.CONFIG_DIR)
+            with open(ks.CONFIG_PATH, "w") as fh:
+                json.dump({"notes": {"203.0.113.10": "web", "198.51.100.87": "relay"}}, fh)
+            _, out, _ = capture(ks.cmd_reload)
+        self.assertIn("Only the source notes changed", out)
+        self.assertIn("relay; shared by 2 nodes: 节点a, b", out)
+        data = json.load(open(ks.ALLOW_PATH))
+        self.assertEqual(data["ips"], self.IPS)
+        self.assertEqual(data["notes"]["203.0.113.10"], {"note": "web", "node_names": "", "node_count": 0})
+
+    def test_new_address_still_asks(self):
+        with open(ks.ALLOW_PATH, "w") as fh:
+            json.dump({"ips": self.IPS[:1], "device": "utun9", "sources": {}}, fh)
+        before = open(ks.ALLOW_PATH).read()
+        with mock.patch("builtins.input", return_value="no") as asked:
+            rc, out, _ = capture(ks.cmd_reload)
+        self.assertEqual((rc, asked.call_count), (1, 1))
+        self.assertRegex(out, r"203\.0\.113\.10 .*no note   <- added")
+        self.assertEqual(open(ks.ALLOW_PATH).read(), before)
+
+    def test_ascii_terminal(self):
+        os.makedirs(ks.CONFIG_DIR)
+        with open(ks.CONFIG_PATH, "w") as fh:
+            json.dump({"notes": {"203.0.113.10": "网站"}}, fh)
+        with contextlib.redirect_stdout(ascii_stdout()):
+            ks._plan_reload(None)
+            ks.cmd_config(["show"])
+
+
+class N7ListNotes(TmpCase):
+    def entry(self, ip, kind, note="", names="", count=0):
+        return {"ip": ip, "source": {"kind": kind, "note": ""}, "note": note, "node_names": names, "node_count": count}
+
+    def listing(self, lang, *entries):
+        return run_status_cmd("list", {"intent": "on", "result": "ok", "checked_at": 0, "allow": list(entries)}, lang)
+
+    def test_columns_and_hint(self):
+        rows = [self.entry("198.51.100.40", "node", "中转机", "a, b", 2), self.entry("198.51.100.41", "node", names="c", count=1),
+                self.entry("203.0.113.10", "clash_direct", "网站"), self.entry("192.0.2.221", "extra")]
+        zh = self.listing("zh", *rows)
+        self.assertIn("  地址             来源               说明\n", zh)
+        self.assertIn("  198.51.100.40    Clash 节点         中转机；2 个节点共用：a, b\n", zh)
+        self.assertIn("  198.51.100.41    Clash 节点         节点名：c\n", zh)
+        self.assertIn("  203.0.113.10     Clash 直连名单     网站\n", zh)
+        self.assertIn("  192.0.2.221      额外名单           无说明\n", zh)
+        self.assertIn("config note <地址> <说明>", zh)
+        en = self.listing("en", *rows)
+        self.assertIn("  198.51.100.40    Clash node         中转机; shared by 2 nodes: a, b\n", en)
+        self.assertIn("config note <address> <note>", en)
+        self.assertNotIn("config note", self.listing("zh", *rows[:3]))     # 都有说明就不提示
+
+    def test_node_name_cannot_pose_as_note(self):
+        names = ks.parse_node_names("proxies:\n  - name: 中转机；网站服务器\n    server: 1.1.1.1\n")["1.1.1.1"]
+        self.assertIn("节点名：中转机 网站服务器\n", self.listing("zh", self.entry("1.1.1.1", "node", names=names[0], count=1)))
+
+    def test_not_reloaded_yet(self):
+        out = self.listing("zh", {"ip": "198.51.100.40", "source": {"kind": "clash_direct", "note": ""}})
+        self.assertNotIn("无说明", out)
+        self.assertIn("还没有说明：开关程序升级后运行一次 sudo", out)
+
+    def test_ascii_terminal(self):
+        st = {"intent": "on", "result": "ok", "checked_at": 0, "allow": [self.entry("203.0.113.10", "node", "网站", "节点", 1)]}
+        with mock.patch.object(ckst, "read_status", return_value=(st, 0)), mock.patch.object(ckst, "LANG", "en"), \
+                contextlib.redirect_stdout(ascii_stdout()):
+            self.assertEqual(ckst.cmd_list(), 0)
+
+    def test_same_wording_in_both_programs(self):
+        for key in [k for k in ks.MSGS if k.startswith(("kind.", "desc."))]:
+            self.assertEqual(ks.MSGS[key], ckst.MSGS[key], key)
 
 
 if __name__ == "__main__":

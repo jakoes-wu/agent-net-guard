@@ -52,6 +52,14 @@ What the watchdog does not cover – only the killswitch protects these:
 
 - pf firewall rules that let traffic out only through Clash, its nodes and an allow list, so no app – desktop apps
   and browsers included – reaches the internet if Clash exits. A launchd daemon checks the rules every 10 seconds.
+- DNS guard (off by default, `sudo killswitch-root config dns-guard on IP…`): sets every network service's DNS
+  servers to public addresses that Clash answers through the TUN, and blocks DNS queries to LAN DNS servers
+  (VPN, hotspot, router), which the killswitch otherwise lets through. If a VPN client changes the DNS servers, the
+  daemon changes them back within 10 seconds (public DNS servers routed through Clash, such as the ones Clash
+  Verge's DNS setting keeps writing, are left alone); turning the guard or the killswitch off restores them.
+- `sudo killswitch-root rollback` goes back to the previously installed version.
+- `clash-killswitch list` shows every allowed address with its source and a note: node names come from the Clash
+  config, other notes are set with `sudo killswitch-root config note IP NOTE`.
 
 Both speak English or Chinese: `agent-net-guard-setup lang zh` switches the messages; English is the default.
 
@@ -192,7 +200,7 @@ is missing or has no valid line, the watchdog uses the `programs.default` next t
 | `agent-net-guard-setup killswitch-files --out DIR` | Export the killswitch files with hashes and install steps |
 | `agent-net-guard-setup lang [en\|zh]` | Show or set the output language for your user |
 | `clash-killswitch status` / `list` | Killswitch state and allow list, read-only, no `sudo` |
-| `sudo /usr/local/libexec/clash-killswitch/killswitch-root -h` | Killswitch control: `on`, `off`, `reload`, … |
+| `sudo /usr/local/libexec/clash-killswitch/killswitch-root -h` | Killswitch control: `on`, `off`, `reload`, `config dns-guard`, `rollback`, … |
 
 A wrapper exits with 75 when it refuses to start its program, and with 127 when it cannot find the real program on
 `PATH`; otherwise it returns the program's exit code.
@@ -212,7 +220,7 @@ A wrapper exits with 75 when it refuses to start its program, and with 127 when 
 | `~/.local/share/agent-net-guard/bin/` | The two wrappers and their two helper copies |
 | `~/.config/agent-net-guard/lang` | Your language choice (`en` or `zh`) |
 | `~/Library/Logs/agent-net-guard.log` | Log: `refuse`, `pause`, `resume`, `kill_session`, `kill_proc`, `tmux_follow`, … |
-| `/Library/Application Support/clash-killswitch/config.json` | Root-owned settings: Clash user, own servers, language |
+| `/Library/Application Support/clash-killswitch/config.json` | Root-owned settings: Clash user, own servers, address notes, language |
 | `/Library/Application Support/clash-killswitch/state/` | Killswitch state and allow list (root only) |
 | `/usr/local/libexec/clash-killswitch/` | Killswitch program |
 | `/Library/LaunchDaemons/io.github.jakoes-wu.clash-killswitch.plist` | Killswitch self-check daemon |
