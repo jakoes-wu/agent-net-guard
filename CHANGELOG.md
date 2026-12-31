@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+### Changed
+
+- `clash-killswitch -h` lists the root commands added in 0.4.0 (`config note`, `config dns-guard on|off`,
+  `rollback`) next to on / off / reload, and points to `killswitch-root -h` for the full list.
+- `killswitch-root reload` refreshes the allow list in the status file right away, so `clash-killswitch list`
+  shows new notes and addresses immediately instead of after the next self-check (up to 10 seconds). Only the
+  list is replaced; the self-check result and the other status fields are still written by the daemon.
+- `clash-killswitch status` prints the on / off / reload commands at the bottom one per line, so each can be
+  copied as a whole line.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

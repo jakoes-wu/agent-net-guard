@@ -338,8 +338,9 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
     "warn_disabled_node": ("the disabled entry {ip} is a current Clash node address; that node is unreachable while the "
                            "killswitch is on", "停用条目 {ip} 是当前 Clash 节点地址，A 打开时该节点连不上"),
     "reload_same": ("The allow list has not changed.", "名单没有变化。"),
-    "reload_sources": ("Only the source notes changed; allow.json was updated (rules not reloaded).",
-                       "名单地址没变，来源说明已更新（未重装规则）。"),
+    "reload_sources": ("Only the source notes changed; allow.json was updated (rules not reloaded). "
+                       "clash-killswitch list shows the new notes now.",
+                       "名单地址没变，来源说明已更新（未重装规则），clash-killswitch list 已可看到。"),
     "reload_confirm": ("Update the allow list? Type yes to continue: ", "确认更新放行名单？输入 yes 继续："),
     "reload_cancel": ("Not updated.", "未更新。"),
     "reload_done": ("Allow list updated ({n} entries).", "已更新放行名单（{n} 条）。"),
@@ -2270,6 +2271,7 @@ def cmd_reload(interactive=True):
             if read_bytes(ALLOW_PATH) != allow_before or read_bytes(EXTRA_PATH) != extra_before:
                 raise KillswitchError("reload_changed")
             _write_allow(data)
+            _refresh_status_allow(data)
         finally:
             lock.release()
         print(msg("reload_sources"))
@@ -2287,6 +2289,8 @@ def cmd_reload(interactive=True):
         _write_allow(data)
         if read_intent() == "on":
             _load_rules(data)
+        # 规则装好后再刷新显示：装失败时 reload 报错退出，list 不提前显示新名单（下一轮自检会写真实结果）
+        _refresh_status_allow(data)
         print(msg("reload_done", n=len(data["ips"])))
     finally:
         lock.release()
@@ -2296,6 +2300,27 @@ def cmd_reload(interactive=True):
 def _write_allow(data):
     atomic_write(ALLOW_PATH, json.dumps(data, ensure_ascii=False, indent=1) + "\n", 0o600)
     log("allow updated count={} device={} ips={}".format(len(data["ips"]), data["device"], ",".join(data["ips"])))
+
+
+def _refresh_status_allow(data):
+    """reload 写完 allow.json 后，把状态文件里的名单（allow 字段）当场换成新的，免得 clash-killswitch list
+    最多 10 秒内还显示旧地址 / 旧说明（用户会以为 reload 没生效）。
+
+    调用方必须持用户锁：自检也在这把锁里整份重写状态，锁外改会与它交错、丢掉一方的内容。
+    只换 allow 一个字段，其余（result、allow_count、checked_at、dns_guard 的改回计数等）原样保留：
+    规则是否真的生效要等自检核过才写，reload 不能替自检宣称“已生效”；不调 write_status，它会整份重写。
+    状态文件不存在或读不懂时不新建（守护进程还没跑过，交给下一轮自检）。这里只影响显示，
+    任何异常都只记日志、不抛：allow.json 已经写成功，不能因为显示字段让 reload 报错。
+    """
+    try:
+        st = read_status()
+        if not st:
+            return
+        st["allow"] = allow_entries(data)
+        atomic_write(STATUS_PATH, json.dumps(st, ensure_ascii=False) + "\n", 0o644)
+        log("status allow refreshed after reload count={}".format(len(st["allow"])))
+    except Exception as exc:
+        log("status allow refresh failed: {}".format(exc))
 
 
 def cmd_on():

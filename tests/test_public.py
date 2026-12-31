@@ -591,6 +591,24 @@ class P6bStandaloneCopies(TmpCase):
             self.assertEqual(r.returncode, 0)
             self.assertIn("not installed", r.stdout.decode())
 
+    def test_killswitch_help_lists_root_commands(self):
+        # 0.4.0 新加的 root 命令要在免 sudo 的帮助里看得到，且确实是 root 程序认的命令
+        root_usage = ks.MSGS["usage"][0]
+        for text in ckst.MSGS["usage"]:
+            for cmd in ("config note IP", "config dns-guard on", "config dns-guard off", "rollback", "{cmd} -h"):
+                self.assertIn(cmd, text)
+        for cmd in ("config note IP", "config dns-guard on", "config dns-guard off", "rollback"):
+            self.assertIn(cmd, root_usage)
+
+    def test_status_hint_one_command_per_line(self):
+        # 状态末尾的命令提示每条一行、行内只有一条 sudo 命令，方便整行拷贝
+        for text in ckst.MSGS["line_hint"]:
+            lines = text.format(cmd="/x/killswitch-root").split("\n")
+            self.assertEqual(len(lines), 3)
+            for line, sub in zip(lines, ("on", "off", "reload")):
+                self.assertEqual(line.count("sudo "), 1)
+                self.assertTrue(line.endswith("sudo /x/killswitch-root " + sub), line)
+
     def test_no_package_imports(self):
         for name in ("guard.py", "killswitch_status.py"):
             tree = ast.parse(open(os.path.join(PKG, name), encoding="utf-8").read())

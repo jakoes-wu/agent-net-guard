@@ -154,7 +154,7 @@ clash-killswitch list
 - 末尾提示“还没有说明：开关程序升级后运行一次 … reload”：升级后还没 `reload` 过，或 root 程序是旧版。
 - 开关关着时首行为“关闭（名单未生效）”：列出的是下次 `on` 时会用的名单。
 - 设定为打开但自检没过时，第二行会提示“注意：自检结果为 broken（原因）”，这时名单不一定在生效，按第 8 节处理。
-- 名单由守护进程每 10 秒写一次，`reload` 后最多 10 秒才反映出来。
+- 名单由守护进程每 10 秒写一次；`reload` 写完名单会当场更新这份显示，紧接着 `list` 就能看到。
 - 提示“开关程序是旧版”：root 程序还没按第 9 节重装，可先用 `sudo /bin/cat '/Library/Application Support/clash-killswitch/state/allow.json'` 看。
 - 只看额外名单（含停用条目）：`sudo $KS allow-extra list`。
 
@@ -207,7 +207,7 @@ sudo $KS reload    # 核对新增 / 删除的地址，确认是自己换的节�
 
 ```sh
 sudo $KS config note 192.0.2.221 VPN 服务器（谁的、做什么用）
-sudo $KS reload        # 只改了说明时不用输 yes，约 10 秒后 clash-killswitch list 显示
+sudo $KS reload        # 只改了说明时不用输 yes，紧接着 clash-killswitch list 就能看到
 ```
 
 - 任何来源的地址都能写；再写一次就是覆盖，不给说明（`config note <IP>`）就是删除。改完要再 `reload` 一次，没有持续提醒。

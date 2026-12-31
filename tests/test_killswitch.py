@@ -7,6 +7,7 @@
 """
 
 import importlib.machinery
+import io
 import json
 import ipaddress
 import importlib.util
@@ -1326,6 +1327,54 @@ class D13KeepPublic(DnsCase):
     def test_strip_rule(self):
         self.assertEqual(ks.dns_strip(["a", "x"], ["x", "y"]), ["a", "x"])
         self.assertEqual(ks.dns_strip(["a", "x", "y"], ["x", "y"]), ["a"])
+
+
+class R1ReloadRefreshesList(DnsCase):
+    """方案 feature-reload-list-refresh §8：reload 写完 allow.json 后，状态文件的 allow 字段当场更新，其余字段不动。"""
+
+    def reload(self, data, changed, sources_changed):
+        with mock.patch.object(ks, "clash_settings", lambda: None), \
+                mock.patch.object(ks, "_plan_reload", lambda before: (data, None, changed, sources_changed)), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = ks.cmd_reload(interactive=False)
+        return rc, out.getvalue()
+
+    def status(self):
+        with open(ks.STATUS_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_notes_only_refreshes_allow(self):
+        before = self.status()
+        data = {"device": "utun1024", "ips": ["198.51.100.87"], "sources": {},
+                "notes": {"198.51.100.87": {"note": "exit"}}}
+        rc, out = self.reload(data, changed=False, sources_changed=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("clash-killswitch list", out)
+        after = self.status()
+        self.assertEqual(after["allow"][0]["note"], "exit")
+        for key in set(before) - {"allow"}:   # 规则是否生效、自检时间、查号码保护计数都留给自检写
+            self.assertEqual(after[key], before[key], key)
+        self.assertTrue(any("status allow refreshed after reload count=1" in ln for ln in self.logs))
+
+    def test_address_change_refreshes_allow(self):
+        data = {"device": "utun1024", "ips": ["198.51.100.87", "203.0.113.9"], "sources": {}, "notes": {}}
+        rc, _ = self.reload(data, changed=True, sources_changed=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual([e["ip"] for e in self.status()["allow"]], ["198.51.100.87", "203.0.113.9"])
+
+    def test_no_status_file_not_created(self):
+        os.remove(ks.STATUS_PATH)
+        data = {"device": "utun1024", "ips": ["198.51.100.87"], "sources": {}, "notes": {}}
+        rc, _ = self.reload(data, changed=False, sources_changed=True)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(ks.STATUS_PATH))
+
+    def test_refresh_failure_does_not_fail_reload(self):
+        data = {"device": "utun1024", "ips": ["198.51.100.87"], "sources": {}, "notes": {}}
+        with mock.patch.object(ks, "read_status", side_effect=OSError("boom")):
+            rc, _ = self.reload(data, changed=False, sources_changed=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("status allow refresh failed" in ln for ln in self.logs))
 
 
 class N1NodeNames(unittest.TestCase):

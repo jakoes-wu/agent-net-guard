@@ -16,7 +16,7 @@ import sys
 import time
 import unicodedata
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 STATUS_PATH = "/var/run/clash-killswitch.status"
 ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
@@ -30,13 +30,18 @@ MSGS = {
 
 Shows the killswitch state (read-only, no sudo): setting, self-check result, allow-list size, last self-check,
 Clash settings, addresses in Clash that are not on the allow list, and extra-list edits not yet applied.
-list prints every allowed address, where it came from and its note (read-only; changes show up within 10 seconds).
+list prints every allowed address, where it came from and its note (read-only; reload shows changes right away, the daemon refreshes it every 10 seconds).
 
-Turn on / off / refresh the list (needs the sudo password):
-  sudo {cmd} on
-  sudo {cmd} off
-  sudo {cmd} reload
-  sudo {cmd} allow-extra list
+Common root commands (need the sudo password):
+  turn on:                 sudo {cmd} on
+  turn off:                sudo {cmd} off
+  refresh the list:        sudo {cmd} reload   (list shows the change right away)
+  extra entries:           sudo {cmd} allow-extra list
+  note for an address:     sudo {cmd} config note IP [NOTE]   (no NOTE clears it; then reload)
+  DNS guard on:            sudo {cmd} config dns-guard on [IP...]   (lookups go to public servers, answered by Clash)
+  DNS guard off:           sudo {cmd} config dns-guard off   (original DNS servers restored)
+  previous root program:   sudo {cmd} rollback
+All root commands: {cmd} -h (no sudo needed).
 
 Output language: AGENT_NET_GUARD_LANG=en|zh, or agent-net-guard-setup lang zh (default English).
 """, """用法：clash-killswitch status
@@ -44,13 +49,18 @@ Output language: AGENT_NET_GUARD_LANG=en|zh, or agent-net-guard-setup lang zh (d
 
 查看整机断网开关状态（只读，不需要 sudo）：开关设定、自检结果、放行名单条数、上次自检时间、
 Clash 设置、Clash 里不在放行名单的地址、额外名单是否改了还没生效。
-list 列出放行名单的每个地址、来源与说明（只读，不需要 sudo；名单改动最迟 10 秒后反映出来）。
+list 列出放行名单的每个地址、来源与说明（只读，不需要 sudo；reload 后马上反映，守护进程每 10 秒也会刷新）。
 
-开 / 关 / 刷新名单（需 sudo 密码）：
-  sudo {cmd} on
-  sudo {cmd} off
-  sudo {cmd} reload
-  sudo {cmd} allow-extra list
+常用的 root 命令（需 sudo 密码）：
+  打开：            sudo {cmd} on
+  关闭：            sudo {cmd} off
+  刷新名单：        sudo {cmd} reload（list 马上能看到变化）
+  额外名单：        sudo {cmd} allow-extra list
+  地址说明：        sudo {cmd} config note IP [说明]（不写说明即清除，之后 reload）
+  打开查号码保护：  sudo {cmd} config dns-guard on [IP...]（查号码改问由 Clash 回答的公网查号台）
+  关闭查号码保护：  sudo {cmd} config dns-guard off（恢复原来的查号台）
+  退回上一版：      sudo {cmd} rollback
+全部 root 命令：{cmd} -h（不用 sudo）。
 
 输出语言：AGENT_NET_GUARD_LANG=en|zh，或 agent-net-guard-setup lang zh（默认英文）。
 """),
@@ -84,8 +94,9 @@ list 列出放行名单的每个地址、来源与说明（只读，不需要 su
                             "读 Clash 配置：{err}（名单可能过期，请检查后 sudo {cmd} reload）"),
     "line_extra_pending": ("The extra list changed but was not reloaded: sudo {cmd} reload",
                            "额外名单改了还没 reload：sudo {cmd} reload"),
-    "line_hint": ("On: sudo {cmd} on    Off: sudo {cmd} off    Refresh list: sudo {cmd} reload",
-                  "开：sudo {cmd} on    关：sudo {cmd} off    刷新名单：sudo {cmd} reload"),
+    # 每条命令单独一行、说明放在前面：三条挤在一行时不好整条选中拷贝
+    "line_hint": ("On:           sudo {cmd} on\nOff:          sudo {cmd} off\nRefresh list: sudo {cmd} reload",
+                  "开：      sudo {cmd} on\n关：      sudo {cmd} off\n刷新名单：sudo {cmd} reload"),
     "list_old_root": ("The killswitch program is an older version and its status has no list. Reinstall it as the "
                       "operations manual describes, or run",
                       "开关程序是旧版，状态里没有名单：请按操作手册重装，或运行"),
@@ -314,7 +325,7 @@ def cmd_status():
 
 
 def cmd_list():
-    """列出放行名单。名单由 root 自检写进状态文件的 allow 字段（每 10 秒刷新），这里只读不改。"""
+    """列出放行名单。名单由 root 自检写进状态文件的 allow 字段（每 10 秒刷新；reload 写完名单也会当场刷新），这里只读不改。"""
     st, rc = read_status()
     if st is None:
         return rc
