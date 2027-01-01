@@ -26,7 +26,7 @@ KS=/usr/local/libexec/clash-killswitch/killswitch-root
 | 关闭（临时停用） | `sudo $KS off` | 是 |
 | 刷新放行名单 | `sudo $KS reload`，看完差异后输入 `yes` | 是 |
 | 列出额外名单 | `sudo $KS allow-extra list` | 是 |
-| 新增放行地址 | `sudo $KS allow-extra add <IP> <备注>`，再 `reload` | 是 |
+| 新增放行地址 | 先按 5.1 选方法：多数写进 Clash 的 route-exclude-address 再 `reload`；少数用 `sudo $KS allow-extra add <IP> <备注>` 再 `reload` | 是 |
 | 停用 / 启用某个地址 | `sudo $KS allow-extra disable <IP>`（或 `enable`），再 `reload` | 是 |
 | 手动自检一次 | `sudo $KS selfcheck` | 是 |
 | 看拦截计数 | `sudo pfctl -a com.apple/clash-killswitch -vs rules` | 是 |
@@ -160,6 +160,45 @@ clash-killswitch list
 
 ### 5.1 添加新的放行地址（白名单）
 
+放行名单不能直接编辑，要先想清楚发往这个地址的流量是怎么出去的。开关只拦从真实网卡（Wi‑Fi、USB 网卡等）直接出去的流量；进了 Clash 网卡的流量一律放行，是否走代理由 Clash 决定。
+
+| 情况 | 做法 |
+| ---- | ---- |
+| 普通网站、服务，经 Clash 代理访问就行 | 什么都不用加 |
+| 新的代理节点（中转机） | 在 Clash 里加好节点后 `reload`，它以“Clash 节点”进名单 |
+| 某个程序要绕开 Clash、直接连这个地址（VPN 服务器、组网服务器、要直连的 ssh 主机等） | 方法一：写进 Clash 的 route-exclude-address |
+| 程序自己从真实网卡连出去、不经 Clash（如部分 VPN 客户端，见第 8 节“VPN 连不上”），或 Clash 按规则直连它，而 Clash 配置里又没排除它 | 方法二：额外名单 |
+
+两种情况都拿不准时用方法一：它同时让流量绕开 Clash 和让开关放行。只加额外名单、不在 route-exclude-address 里时，普通程序的流量仍会进 Clash 网卡，放行对它没有作用。
+
+**方法一：写进 Clash 的 route-exclude-address**
+
+1. 在 Clash Verge Rev 里把地址加进 TUN 设置的 `route-exclude-address`，写单个地址 `203.0.113.10/32`，让 Clash 重新载入配置。开关读的是 Clash Verge Rev 生成的 `clash-verge.yaml`，可以这样确认已写进去：
+
+   ```sh
+   grep -n '203.0.113.10' ~/Library/Application\ Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml
+   ```
+
+2. 写说明（可选，见 5.5），再刷新名单：
+
+   ```sh
+   /bin/zsh -f
+   KS=/usr/local/libexec/clash-killswitch/killswitch-root
+   sudo $KS config note 203.0.113.10 某某服务器（用途、端口、加入日期）
+   sudo $KS reload        # 核对打印的差异，标“← 新增”的就是这条，然后输入 yes
+   ```
+
+3. 核对：
+
+   ```sh
+   clash-killswitch list                          # 来源一栏应为“Clash 直连名单”
+   route -n get 203.0.113.10 | grep interface     # 应为真实网卡（如 en0），不是 Clash 网卡
+   ```
+
+   最后实际连一次（ssh、VPN 登录等）确认能通。
+
+**方法二：加进额外名单**
+
 ```sh
 /bin/zsh -f
 KS=/usr/local/libexec/clash-killswitch/killswitch-root
@@ -168,6 +207,7 @@ sudo $KS reload        # 核对打印的差异，标“← 新增”的就是这
 clash-killswitch status
 ```
 
+- 同一地址两种方法都用了也没关系，`list` 只显示先读到的来源（节点 → Clash 直连名单 → 额外名单）。
 - 只接受单个公网 IPv4 地址（可带 `/32`），不接受域名、网段、私网地址。
 - 备注最多 120 个字，写清是什么服务器、为什么放行。
 - 地址已经在名单里（不论启用还是停用）会报错，这时改用 `enable`。
