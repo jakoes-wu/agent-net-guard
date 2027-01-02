@@ -1,6 +1,6 @@
 # 整机断网开关操作手册
 
-整机断网开关打开后，本机只能经 Clash 上公网：Clash 退出、被切成直连，或者某个程序绕开 Clash 直连公网时，这些流量都会被系统防火墙（pf）丢掉。局域网（路由器、局域网里的其它设备）不受影响。设计与实测记录见 [方案文档](../feature/feature-killswitch.md)。
+整机断网开关打开后，本机只能经 Clash 上公网：Clash 退出、被切成直连，或者某个程序绕开 Clash 直连公网时，这些流量都会被系统防火墙（pf）丢掉。局域网（路由器、局域网里的其它设备）不受影响：本机能连它们，它们也能连进本机（0.4.1 及以前开着开关时连不进本机，见[修复说明](../bugfix/fix-killswitch-lan-inbound.md)）。例外是 IPv6：只放行链路本地地址（`fe80` 开头），别的设备用其它 IPv6 地址连进来时，应答会被拦。设计与实测记录见 [方案文档](../feature/feature-killswitch.md)。
 
 本手册按 0.2.0 版编写，命令与提示文字摘自 `src/agent_net_guard/data/killswitch/killswitch-root` 和 `src/agent_net_guard/killswitch_status.py`。下文示例是中文输出：root 程序的语言用 `sudo /usr/local/libexec/clash-killswitch/killswitch-root config set-lang zh` 设置，`clash-killswitch` 的语言用 `agent-net-guard-setup lang zh` 设置，两者默认都是英文。
 
@@ -77,6 +77,8 @@ clash-killswitch status
 
 断网开关只拦公网，内网地址一律放行。系统查号码（DNS）用的是网络服务上的查号台：公司 VPN、热点、路由器下发的通常是内网地址，查询走 VPN 或物理网卡，不经 Clash，查号台再替您问公网，目标网站的域名服务器看到的是这些查号台的出口。
 
+第一次打开必须写出用哪几个公网查号台，例如 `sudo $KS config dns-guard on 1.1.1.1`；地址会存进设置，以后只写 `config dns-guard on` 就行，换地址时再写一次。
+
 打开查号码保护后：
 
 - 各网络服务的查号台都设成您给的公网地址（最多 4 个，不能在放行名单里）。发往公网地址的查询进 Clash 的 TUN，由 Clash 回答。
@@ -112,6 +114,7 @@ sudo /usr/local/libexec/clash-killswitch/killswitch-root on
 ```
 
 - `off` 输出“已关闭，整机网络恢复原状。”，之后守护进程不会再装回规则，直到下次 `on`。
+  如果提示“拦截规则没能清掉”或“查号台没能全部恢复”，开关已经设为关闭，约 10 秒内自检会接着处理；仍不行就运行提示里给出的命令。
 - `on` 输出“已打开。自检：ok”。如果还没有放行名单，`on` 会先走一遍 `reload`，要输 `yes` 确认。
 - `on` 时如果发现 Clash 里有名单外的地址，会提示“警告：<地址> 不在放行名单里……请运行 … reload”。开关照样打开，只是这些地址此刻连不上。
 - 需要先关开关的场合：
@@ -330,10 +333,10 @@ sudo $KS reload        # 只改了说明时不用输 yes，紧接着 clash-kills
 | 酒店 / 机场 Wi‑Fi 的登录页打不开 | Clash 起来之前登录页走直连，被拦 | 先 `off`，登录完 `on` |
 | Clash 用规则模式时，按规则直连的网站打不开 | 规则模式下 DIRECT 走物理网卡，被拦 | 设计行为；这类网站要经代理，或改用全局模式 |
 | 系统对时、`.local` 这类名字解析异常 | Clash 走直连查这些名字时被拦 | 作者本机实测正常；出现时把日志和时间记下来再分析 |
-| config 报“设置文件 … 不安全或读不懂” | 设置文件被手工改坏，或属主、权限不对 | 先 `sudo /bin/cat '/Library/Application Support/clash-killswitch/config.json'` 看内容，再 `sudo /bin/rm` 删掉它，重新做第 9 节第 5 步 |
+| config 报“设置文件 … 不安全或读不懂” | 设置文件被手工改坏，或属主、权限不对 | 先 `sudo /bin/cat '/Library/Application Support/clash-killswitch/config.json'` 看内容，再 `sudo /bin/rm` 删掉它，重新做第 9 节第 6、7 步（登记过自有服务器的要重新登记） |
 | reload 报“Clash 设置未配置，请先运行 …” | 还没指定用哪个用户的 Clash Verge Rev 配置 | `sudo $KS config set-clash-user <用户名>` |
 | sudo 命令报“须以 root 运行” | 忘了加 sudo | 加上 `sudo` |
-| 按第 9 节重装后 `list` 仍提示“开关程序是旧版” | 整段一次性粘贴，命令被 sudo 密码提示吃掉，安装没执行（没有出现“已安装”） | 按第 9 节分步：先 `sudo -v` 输密码，再粘贴其余命令 |
+| 按第 9 节重装后 `list` 仍提示“开关程序是旧版” | 整段一次性粘贴，命令被 sudo 密码提示吃掉，安装没执行（没有出现“已安装”） | 按第 9 节一步一步来，每次只粘贴一步里的命令 |
 
 ## 9. 安装、升级与卸载
 
@@ -344,19 +347,26 @@ sudo $KS reload        # 只改了说明时不用输 yes，紧接着 clash-kills
 agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files
 ```
 
-然后分步输入，**不要把整段一次性粘贴**：第一条 sudo 要密码时，后面粘进去的几行会被当成密码吃掉，`less` 也会停住等按键，
-结果安装那一步根本没执行（作者实际遇到过：命令全贴进去了，但没有任何输出，程序还是旧版）。
+然后一步一步来，**每次只粘贴一步里的命令，等它跑完再贴下一步**：`/bin/zsh -f` 会换一个 shell，`sudo -v` 和 `reload` 会等您输入，
+和它们一起贴进去的后面几行会丢，结果安装那一步根本没执行（作者实际遇到过：命令全贴进去了，但没有任何输出，程序还是旧版）。
+开始前要先装好命令行工具（`xcode-select --install`），Clash Verge Rev 已打开 TUN。
 
-第 1 步：开干净终端，先单独输一次密码（之后几分钟内的 sudo 不再问密码）：
+第 1 步：开一个干净的终端环境：
 
 ```sh
 /bin/zsh -f
+```
+
+第 2 步：单独输一次密码（之后几分钟内的 sudo 不再问密码）：
+
+```sh
 /usr/bin/sudo -v
 ```
 
-第 2 步：输完密码后，再粘贴下面这段，把三个文件放进暂存目录并核对：
+第 3 步：把三个文件放进 root 所有的暂存目录（全新的 Mac 没有 `/usr/local/libexec`，第一条负责建，已有时不改它）：
 
 ```sh
+/usr/bin/sudo /bin/mkdir -p -m 755 /usr/local/libexec
 SRC=<导出目录>
 STG=/usr/local/libexec/clash-killswitch.staging
 /usr/bin/sudo /bin/rm -rf $STG
@@ -365,37 +375,64 @@ for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.pl
   /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null
 done
 /usr/bin/sudo /bin/chmod -N $STG/*
-/bin/ls -le $STG                                # 三个普通文件、没有访问控制列表条目
-/usr/bin/shasum -a 256 $STG/*                   # 与 killswitch-files 打印的哈希值一致
 ```
 
-第 3 步（可选）：通读审阅，单独输入，看完按 `q` 退出（另两个文件同样）：
+第 4 步：与 `killswitch-files` 打印的哈希值逐个比对，**有一个对不上就停在这里**；`ls` 应列出三个普通文件、没有访问控制列表条目：
+
+```sh
+/bin/ls -le $STG
+/usr/bin/shasum -a 256 $STG/*
+```
+
+想先通读审阅的，单独输入下面这条，看完按 `q` 退出（另两个文件同样）：
 
 ```sh
 /usr/bin/less $STG/killswitch-root
 ```
 
-第 4 步：安装并核对：
+第 5 步：安装，并核对 `killswitch-root` 的哈希值与第 4 步一致：
 
 ```sh
 /usr/bin/sudo /bin/sh $STG/install-root.sh
-/usr/bin/shasum -a 256 /usr/local/libexec/clash-killswitch/killswitch-root   # 与第 2 步里 killswitch-root 的一致
+/usr/bin/shasum -a 256 /usr/local/libexec/clash-killswitch/killswitch-root
 ```
 
-第 5 步（只在首次安装时做）：指定 Clash Verge Rev 是哪个用户在用，按需登记自有服务器，再生成名单并打开：
+升级到这里为止，输入 `exit` 退出。断网开关原来开着的，约 10 秒后自检会自动换上新版的规则。
+
+第 6 步（只在首次安装时做）：指定 Clash Verge Rev 是哪个用户在用（`killswitch-files` 打印的步骤里已填好当前用户名）：
 
 ```sh
 KS=/usr/local/libexec/clash-killswitch/killswitch-root
 /usr/bin/sudo $KS config set-clash-user <你的用户名>
-/usr/bin/sudo $KS config own-server add <IP>      # 可选：允许受守护的程序直连的自有服务器，该地址还须在 Clash 的 route-exclude-address 里
-/usr/bin/sudo $KS reload                          # 核对名单后输入 yes
+```
+
+需要让受守护的程序直连自有服务器时再登记它，该地址还须在 Clash 的 route-exclude-address 里：
+
+```sh
+/usr/bin/sudo $KS config own-server add <IP>
+```
+
+第 7 步（只在首次安装时做）：生成放行名单，核对后输入 `yes`：
+
+```sh
+/usr/bin/sudo $KS reload
+```
+
+第 8 步（可选）：打开断网开关：
+
+```sh
 /usr/bin/sudo $KS on
+```
+
+第 9 步：核对状态，退出干净的终端环境：
+
+```sh
+clash-killswitch status
 exit
 ```
 
-**装好的标志**：第 4 步输出“已安装。……”，指纹与第 2 步一致；首次安装时下一行是“下一步：……”（照第 5 步做），重装或升级时已设过 Clash 用户，下一行改为“设置已保留……”（第 5 步不用做）；约 10 秒后 `clash-killswitch list` 能列出名单（不再提示“开关程序是旧版”）。没有看到“已安装”就说明没装上，从第 1 步重来。
+**装好的标志**：第 5 步输出“已安装。……”，指纹与第 4 步一致；首次安装时下一行是“下一步：……”（照第 6 步起做），重装或升级时已设过 Clash 用户，下一行改为“设置已保留……”（第 6、7 步不用做）；约 10 秒后 `clash-killswitch list` 能列出名单（不再提示“开关程序是旧版”）。没有看到“已安装”就说明没装上，从第 1 步重来。
 
-- `/usr/local/libexec` 不存在时，先运行 `/usr/bin/sudo /bin/mkdir -m 755 /usr/local/libexec`。
 - 安装脚本只从暂存目录复制，装完会删掉暂存目录；重装时守护进程先停再起。设置文件
   `/Library/Application Support/clash-killswitch/config.json` 重装时保留。
 - 从 0.3.0 及以前的版本升级后运行一次 `sudo $KS reload`，放行名单才有说明列；地址没变时不用输 `yes`，也不重装规则。
@@ -407,13 +444,13 @@ exit
 ### 9.1 从 0.1.0（claude-net-guard）升级
 
 0.2.0 起断网开关改名为 clash-killswitch，程序、守护进程、锚点和目录都换了名字（对照见第 10 节）。升级就按上面第 1～4 步
-装新版，**第 5 步不用做**：第 4 步的 `install-root.sh` 装好新版后会自动接管旧版，按下面的顺序进行，任何时刻至少有一套规则在拦：
+装新版，**第 6、7 步不用做**：第 5 步的 `install-root.sh` 装好新版后会自动接管旧版，按下面的顺序进行，任何时刻至少有一套规则在拦：
 
 1. 以旧版为准，复制设置文件（新版已有设置文件时保留新版的）、开关设定、放行名单和额外名单；
 2. 旧版开着时，用新锚点装好规则、打开 pf 并核对规则；
 3. 核对通过后才停掉旧守护进程、清空旧锚点、删除旧文件（旧日志 `/var/log/claude-killswitch.log` 保留）。
 
-- **成功的标志**：第 4 步在“已安装。……”之前有一行“已接管 0.1.0 旧版（开关 on，设置文件 copied）并卸掉旧版。”（括号里是实际的开关设定与设置文件处理方式：copied 复制、kept 保留新版、none 旧版没有）。“已安装”之后一般是“设置已保留……”；旧版没设过 Clash 用户（如设置文件 none）时仍是“下一步：……”，照第 5 步做。之后 `clash-killswitch status` 应为打开、自检正常，`clash-killswitch list` 的名单与升级前一致。
+- **成功的标志**：第 5 步在“已安装。……”之前有一行“已接管 0.1.0 旧版（开关 on，设置文件 copied）并卸掉旧版。”（括号里是实际的开关设定与设置文件处理方式：copied 复制、kept 保留新版、none 旧版没有）。“已安装”之后一般是“设置已保留……”；旧版没设过 Clash 用户（如设置文件 none）时仍是“下一步：……”，照第 6 步起做。之后 `clash-killswitch status` 应为打开、自检正常，`clash-killswitch list` 的名单与升级前一致。
 - **旧版文件不可信时停下**：旧设置文件或旧开关设定文件属主、权限不对（或读不懂）时，输出“接管旧版在第 2 / 3 步失败：legacy settings file … / legacy intent file …”，不接管、旧版照常在拦。用 `sudo /bin/cat` 看过内容后，修正属主权限（`sudo chown root:wheel`、`sudo chmod 644` 设置文件 / `600` 开关设定）或删掉该设置文件，再从第 1 步重装。
 - **失败时**：输出“接管旧版在第 N 步失败……”或“新规则没通过核对……；已撤回，旧版保持运行”，安装脚本以失败退出。新版这边装上的规则、状态和守护进程已撤掉，旧版照常在拦。看明白原因后重新从第 1 步装一次即可，接管会再次以旧版为准。
 - 没装过旧版时在“已安装”之前输出“没有发现 0.1.0 旧版，无需接管。”，属正常。
@@ -426,7 +463,7 @@ exit
 sudo /usr/local/libexec/clash-killswitch/killswitch-root uninstall
 ```
 
-依次停守护进程、关闭开关、删除规则、状态目录（含额外名单）、设置文件目录和安装文件，输出“已卸载：……均已删除。”。如果提示“锚点规则没能清空，已停止卸载”，先运行 `sudo pfctl -a com.apple/clash-killswitch -F all`，再卸载一次。重新安装后，额外名单恢复为默认内容（空），设置要重新做第 5 步。
+依次停守护进程、关闭开关、删除规则、状态目录（含额外名单）、设置文件目录和安装文件，输出“已卸载：……均已删除。”。如果提示“锚点规则没能清空，已停止卸载”，先运行 `sudo pfctl -a com.apple/clash-killswitch -F all`，再卸载一次。重新安装后，额外名单恢复为默认内容（空），设置要重新做第 6、7 步，要打开再做第 8 步。
 
 ## 10. 文件位置
 

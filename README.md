@@ -148,8 +148,8 @@ If you only want the killswitch, skip `install-shim` and go to step 4 below.
    agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files
    ```
 
-   Follow the printed steps (`install-root.sh`, then `config set-clash-user <your user name>`, `reload`, `on`), then
-   check it with `clash-killswitch status`. The full guide is the
+   Follow the printed steps, pasting one numbered step at a time; your user name is already filled in, and the last
+   step checks the result with `clash-killswitch status`. The full guide is the
    [killswitch manual](https://github.com/jakoes-wu/agent-net-guard/blob/main/docs/manual/killswitch-operations.md) (in Chinese).
 
 ## Upgrading from claude-net-guard 0.1.0

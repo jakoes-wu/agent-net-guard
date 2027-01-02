@@ -400,6 +400,44 @@ class P6InstallShim(TmpCase):
             self.assertEqual(setup_cmd.sha256(dest), setup_cmd.sha256(os.path.join(PKG, "data", "killswitch", name)))
         self.assertIn("install-root.sh", out)
 
+    def steps(self, lang, user="alice"):
+        """打印的步骤 → [[第 1 步的命令行…], …]：缩进 5 格的是命令，“N. ”开头的是说明。"""
+        entry = mock.Mock(pw_name=user)
+        with mock.patch.object(setup_cmd, "LANG", lang), mock.patch.object(setup_cmd.pwd, "getpwuid", return_value=entry), \
+                mock.patch.dict(os.environ, {"AGENT_NET_GUARD_LANG": lang}):
+            rc, out, _ = self.run_setup("killswitch-files", "--out", os.path.join(self.tmp, "k s"))
+        self.assertEqual(rc, 0)
+        groups = []
+        for ln in out.splitlines():
+            if re.match(r"\d+\. ", ln):
+                groups.append([])
+            elif ln.startswith("     "):
+                groups[-1].append(ln[5:])
+        return groups
+
+    def test_killswitch_steps(self):
+        en, zh = self.steps("en"), self.steps("zh")
+        self.assertEqual(en, zh)                          # 中英两份命令一致
+        self.assertEqual(len(en), 9)
+        # 会换 shell 或等键盘输入的命令独占一步，后面没有会被吃掉的行
+        root = "/usr/bin/sudo " + setup_cmd.ROOT_CMD
+        for alone in ("/bin/zsh -f", "/usr/bin/sudo -v", root + " reload"):
+            self.assertIn([alone], en)
+        flat = [ln for g in en for ln in g]
+        self.assertLess(flat.index("/usr/bin/sudo /bin/mkdir -p -m 755 /usr/local/libexec"),
+                        flat.index("/usr/bin/sudo /bin/mkdir -m 755 $STG"))
+        self.assertIn(root + " config set-clash-user alice", flat)
+        for ln in flat:
+            self.assertNotIn("#", ln)                     # zsh -f 交互模式不认注释
+            self.assertNotRegex(ln, r"<[^>]*>")           # 没有要自己替换的占位符
+        shell = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"
+        r = subprocess.run([shell, "-n"], input="\n".join(flat).encode(), stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_killswitch_steps_quote_user(self):
+        flat = [ln for g in self.steps("en", "a b;c") for ln in g]
+        self.assertIn("/usr/bin/sudo " + setup_cmd.ROOT_CMD + " config set-clash-user 'a b;c'", flat)
+
 
 class P6ProgramList(TmpCase):
     """受守护程序名单（方案 feature-program-table.md §8 第 1～4 条）。"""
@@ -647,6 +685,9 @@ class P10MessageTables(unittest.TestCase):
         for key in [k for k in ckst.MSGS if k.startswith("ks.")]:
             self.assertEqual(ckst.MSGS[key][1].strip(), ks.MSGS[key][1].strip(), key)
             self.assertIn(key, guard.MSGS, key)
+        # 上面从 killswitch_status 一侧查，那份漏加时查不出来，新代码单独核三份
+        for mod in (ks, ckst, guard):
+            self.assertEqual(len([t for t in mod.MSGS["ks.lan_rules_outdated"] if t]), 2)
 
 
 class P11Language(TmpCase):

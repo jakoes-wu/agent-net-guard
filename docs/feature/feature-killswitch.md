@@ -93,14 +93,15 @@ block drop out quick inet proto udp to 198.51.100.1 port 9     # 自检探针：
 pass  out quick on lo0 no state                                 # 回环不建状态，见下
 pass  out quick on <TUN 网卡名，取自 allow.json 中的 device，须匹配 ^utun[0-9]+$>
 pass  out quick inet proto udp from any port 68 to any port 67 # DHCP
-pass  out quick inet to <ks_lan>
+pass  out quick inet to <ks_lan> no state                      # 0.4.2 起不建状态，见下
 pass  out quick inet to <ks_allow>
-pass  out quick inet6 to <ks_v6_ok>
+pass  out quick inet6 to <ks_v6_ok> no state
 block drop out quick inet all
 block drop out quick inet6 all
 ```
 
 - 回环一条必须写 `no state`（2026-12-12 实测）：带默认 `keep state` 时，连 127.0.0.1 的 Clash 代理端口（7900–7904 实测）全部超时（原因推断为本机连本机的包先“出”后“进” lo0、“进”的一次被判状态不符丢弃，未读 pf 源码或抓包证实），claude 报接口错误、新会话被看门狗拒绝启动；改 `no state` 后 0.03 s 连通。脚本与输出见 `作者本机的实测目录 diag-lo0.sh`、`diag-lo0-out.txt`。
+- 内网两条 0.4.2 起也写 `no state`：默认写法只认本机主动发起的连接，别的设备连进来时本机的应答被拦、对方一直超时。见 [修复方案](../bugfix/fix-killswitch-lan-inbound.md)。
 - 不再按“物理网卡列表”展开，改为“除回环和 Clash 的 TUN 外一律受限”。新插的 USB 网卡、iPhone 共享网络立即受限，没有空档。其它 VPN 的 utun 也受限（见 §7）。
 - 原草案的 IPv6 写法 `to ! { fe80::/10, ff00::/8 }` 在本机 `pfctl -nvf -` 报 `syntax error`（已核），改为表 `<ks_v6_ok>`，该写法可解析（已核）。`<ks_allow>` 只放 IPv4，因为 Clash `ipv6: false`、节点全是 IPv4。
 - 直连模式下 mihomo 从物理网卡直连任意公网 IP，不在 `<ks_allow>` 里的全部被丢弃，因此“误改成直连”也被拦住。
@@ -128,7 +129,7 @@ block drop out quick inet6 all
   3. 读额外名单（不存在时按默认内容参与计算，默认文件在取锁后写入），按上面的合并规则算出新名单，与当前 `allow.json` 比较，打印新增 / 删除的地址（各带来源：节点 / Clash 直连 / 额外名单备注）、被停用条目挡掉的地址与网卡名，用户输入 `yes` 才写入 `allow.json`。第 1–3 步的解析、比较、等用户确认都在锁外进行（避免用户停在确认提示时长时间持锁，自检被跳过、`checked_at` 陈旧而误报）；确认后再取锁，核对 `allow.json` 与 `allow-extra.conf` 在此期间都未变（比较锁外读到的原始字节与取锁后重读的字节，不用修改时间或 inode；变了就报错重来），写入；意图为 on 时随即重新加载规则，再释放锁。
   4. 读到的值只写进规则文件与 `allow.json`，不拼进 shell 命令（子进程一律列表形式调用）。
 - `on`：`allow.json` 不存在时先走 `reload`；写意图 on → 生成规则文件 → `pfctl -a com.apple/claude-killswitch -f <规则文件>` → `pfctl -E` 取令牌写 `token` → 立即 `selfcheck` 并打印结果；装规则或取令牌失败时，原意图为 off 的回滚为 off（清空锚点、释放令牌）再报错，原意图已为 on 的保持不动（守护进程照旧维持）；`allow.json` 不存在时调用的 `reload` 在取锁前执行（同 `reload` 的取锁时机），2b 扫描也在取锁前执行；结果里 `unlisted` 或 `unlisted_error` 非空时当场打印警告（“这些地址此刻已连不上”）和 `reload` 命令。
-- `off`：写意图 off → `pfctl -a com.apple/claude-killswitch -F all` → `pfctl -X <令牌>`（令牌无效时忽略，记日志）→ 打印“已关闭，整机网络恢复原状”。自检修复时若重新 `pfctl -E`，只保存最新令牌，旧令牌丢失，`off` 后 pf 可能仍处于启用状态；此时锚点已清空、主规则集只有系统原有规则，对网络无影响，不额外处理。
+- `off`：写意图 off → `pfctl -a com.apple/claude-killswitch -F all` → `pfctl -X <令牌>`（令牌无效时忽略，记日志）→ 打印“已关闭，整机网络恢复原状”（0.4.2 起，规则没清掉或查号台没全部恢复时说明原因并返回 1）。自检修复时若重新 `pfctl -E`，只保存最新令牌，旧令牌丢失，`off` 后 pf 可能仍处于启用状态；此时锚点已清空、主规则集只有系统原有规则，对网络无影响，不额外处理。
 - 互斥：`on` / `off` / `reload` / `selfcheck` / `uninstall` 在命令入口对状态目录里的 `lock` 文件加一次排他锁（`fcntl.flock`），持锁读意图、做完全部动作再释放（`reload` 的取锁时机见上）。flock 的锁按“打开的文件”计，同一进程再开一次同一文件也会互斥（评审实测返回 errno 35），所以**只在入口取一次锁**，子命令之间的调用一律调不取锁的内部实现函数：`on` → `_reload()`（`allow.json` 不存在时；这是首装，确认提示停在锁内，但此时意图尚未为 on，自检被跳过也不会误报陈旧）、`_load_rules()`、`_selfcheck()`；`reload` → `_load_rules()`（意图为 on 时）；`uninstall` → `_off()`；`selfcheck` 修复时 → `_load_rules()`。用户命令拿不到锁就等（最多 15 s，超时报错）；`selfcheck` 拿不到锁就跳过本轮（`LOCK_NB`），避免“自检读到 on → 用户 off 清空锚点 → 自检判条数不符又装回”。
 - `selfcheck`（守护进程每 10 s 调用，也可手动）：
   1. 意图为 off：锚点规则非空时清空并记日志（兜住“off 与自检并发”或旧版本残留），写状态 `result=off`（`unlisted` 空数组、`unlisted_error` 空字符串、`extra_pending` false，均不计算），结束。
@@ -252,6 +253,7 @@ A 的用例需 sudo，由用户在场执行；B 的用例由 `run.py` 自动跑�
 | 编号 | 场景 | 判据 |
 | ---- | ---- | ---- |
 | K1 | `on` 后、Clash 正常 | `status` 显示 ok；浏览器打开 google.com；`ssh` 局域网设备正常 |
+| K1b（0.4.2 补） | `on` 后，从另一台机器连本机 22 端口（不能从本机连自己：走回环，不算数） | 连得上；K2 状态下同样连得上 |
 | K2 | A 打开，退出 Clash | `curl -m5 --interface en0 https://1.1.1.1` 超时；`ping <局域网网关>` 通；重开 Clash 后 K1 判据恢复 |
 | K3 | A 打开，Clash 切直连模式 | `curl -m5 https://1.1.1.1` 失败，且 `pfctl -a com.apple/claude-killswitch -vs rules` 中 `inet all` 那条的计数增加；切回全局后恢复 |
 | K4 | A 打开，往 `clash-verge.yaml` 加一个假节点 IP | 不执行 `reload` 时 `allow_count` 不变；`reload` 打印该新增地址，输入 `yes` 后才变化；加 `0.0.0.0/1` 时 `reload` 报错不更新；把一个节点 `server` 改成域名时 `reload` 报错不更新；`dns` 段 `ipcidr` 下的 `240.0.0.0/4`、`0.0.0.0/32` 不出现在名单里（这两条也可用 `killswitch-root` 的解析函数做免 sudo 单测） |

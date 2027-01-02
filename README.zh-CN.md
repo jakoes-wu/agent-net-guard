@@ -136,8 +136,7 @@ agent-net-guard-setup install-shim
    agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files
    ```
 
-   照打印的步骤做（`install-root.sh`，然后 `config set-clash-user <你的用户名>`、`reload`、`on`），再用
-   `clash-killswitch status` 确认。完整说明见[断网开关操作手册](docs/manual/killswitch-operations.md)。
+   照打印的步骤做，每次只粘贴一个编号里的命令；用户名已经填好，最后一步用 `clash-killswitch status` 确认。完整说明见[断网开关操作手册](docs/manual/killswitch-operations.md)。
 
 ## 从 claude-net-guard 0.1.0 升级
 

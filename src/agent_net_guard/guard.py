@@ -36,7 +36,7 @@ import time
 import urllib.parse
 
 # 与包的 __init__.__version__ 保持一致（发版检查核对）；这里单独写一份，因为本文件不能 import 包内模块。
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 PREFIX = "[agent-net-guard]"
 LOG_PATH = os.path.expanduser("~/Library/Logs/agent-net-guard.log")
@@ -101,6 +101,8 @@ MSGS = {
                              "探针包未被锚点规则计数（锚点可能未被求值）"),
     "ks.dns_rules_mismatch": ("the DNS block rules do not match the DNS guard state",
                               "查号码拦截规则与查号码保护的状态不符"),
+    "ks.lan_rules_outdated": ("the local network rules are from an older version, so other devices cannot connect in",
+                              "内网放行还是旧版规则，别的设备连不进本机"),
     "ks.read_failed": ("read failed", "读取失败"),
     "ks.timeout": ("read timed out", "读取超时"),
     "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),

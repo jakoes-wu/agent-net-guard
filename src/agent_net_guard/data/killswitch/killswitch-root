@@ -118,6 +118,10 @@ LOCK_WAIT_S = 15.0       # 用户命令等锁上限；自检拿不到锁直接�
 SCAN_TIMEOUT_S = 2.0     # 读 clash-verge.yaml 的子进程超时
 CMD_TIMEOUT_S = 10.0     # 单条外部命令超时
 DEVICE_RE = re.compile(r"^utun[0-9]+$")
+# 放行内网的规则原文。必须 no state：默认写法会被 pf 补成 flags S/SA keep state，只认本机主动发起的连接；别的设备连进来时
+# 本机的应答（SYN+ACK）对不上，被后面的 block 丢掉，对方一直超时（方案 docs/bugfix/fix-killswitch-lan-inbound.md）。
+# 渲染与查号码拦截的插入位置共用这一行，改写法只改这里。
+LAN_PASS = "pass  out quick inet to <ks_lan> no state"
 
 # unlisted_error 只有这四种固定代码：看门狗按“代码”去重，带变化细节会每次都刷（细节进日志）。
 SCAN_ERR_READ = "read_failed"
@@ -263,8 +267,12 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
                      "note IP [说明] | set-lang en|zh | "
                      "dns-guard on [IP...] | dns-guard off，见 -h"),
     # 查号码保护（方案 feature-dns-guard.md）
-    "dns_servers_empty": ("no DNS server given and none saved; usage: config dns-guard on IP [IP...]",
-                          "没有给查号台地址，也没有已保存的；用法：config dns-guard on IP [IP...]"),
+    # 例子只用 1.1.1.1：scripts/check_public.sh 的地址白名单里没有别的公共查号台
+    "dns_servers_empty": ("no DNS server given and none saved. The first time, name the public DNS servers to use "
+                          "(up to {max}; they are remembered afterwards), for example:\n"
+                          "  sudo {cmd} config dns-guard on 1.1.1.1",
+                          "没有给查号台地址，也没有已保存的。第一次打开要写出用哪几个公网查号台（最多 {max} 个，之后会记住），例如：\n"
+                          "  sudo {cmd} config dns-guard on 1.1.1.1"),
     "dns_server_bad": ("DNS server {value} is not a public IPv4 address", "查号台 {value} 不是公网 IPv4 地址"),
     "dns_server_allowed": ("DNS server {ip} is on the allow list: its queries would leave directly instead of through "
                            "Clash; pick another address",
@@ -349,6 +357,13 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
     "on_unlisted": ("Warning: {what} not on the allow list; these addresses are unreachable now. Run sudo {cmd} reload",
                     "警告：{what} 不在放行名单里，这些地址此刻已连不上；请运行 sudo {cmd} reload"),
     "on_unlisted_error": ("Clash config: {err}", "Clash 配置：{err}"),
+    "off_flush": ("the switch is set to off, but the blocking rules could not be removed yet. The self-check retries "
+                  "within about 10 seconds; if you are still offline, run sudo pfctl -a {anchor} -F all",
+                  "开关已设为关闭，但拦截规则没能清掉。约 10 秒内自检会再清一次；还上不了网就运行 "
+                  "sudo pfctl -a {anchor} -F all"),
+    "off_dns": ("turned off, but the DNS servers are not all restored yet. The self-check keeps trying; if host names "
+                "still do not resolve, run these by hand:\n{cmds}",
+                "已关闭，但查号台没能全部恢复。自检会继续恢复；还是打不开网页就手工运行下面的命令：\n{cmds}"),
     "off_done": ("Turned off; the network is back to normal.", "已关闭，整机网络恢复原状。"),
     "adopt_none": ("No 0.1.0 install found; nothing to adopt.", "没有发现 0.1.0 旧版，无需接管。"),
     "adopt_done": ("Adopted the 0.1.0 install (setting {intent}, settings file {config}) and removed it.",
@@ -387,6 +402,8 @@ Emergency: sudo pfctl -a com.apple/clash-killswitch -F all
                              "探针包未被锚点规则计数（锚点可能未被求值）"),
     "ks.dns_rules_mismatch": ("the DNS block rules do not match the DNS guard state",
                               "查号码拦截规则与查号码保护的状态不符"),
+    "ks.lan_rules_outdated": ("the local network rules are from an older version, so other devices cannot connect in",
+                              "内网放行还是旧版规则，别的设备连不进本机"),
     "ks.read_failed": ("read failed", "读取失败"),
     "ks.timeout": ("read timed out", "读取超时"),
     "ks.invalid": ("has entries reload cannot accept", "有 reload 无法接受的项"),
@@ -988,7 +1005,7 @@ def render_rules(device, allow_ips, dns_block=False):
     第一条是自检探针；quick 保证命中即止（子锚点里的 quick 结束整个规则集，2026-12-12 已核）。回环一条不建状态，原因见该行注释。IPv6 放行写成表 <ks_v6_ok>：`to ! { … }` 在本机 pfctl 报语法错误（已核）。
 
     dns_block 为 True 时（查号码保护生效且设置已核对，见 dns_block_wanted）在放行内网之前加两行，拦下发往内网 /
-    链路本地查号台的查询；为 False 时输出与 0.3.0 逐字相同（旧版程序按条数核对，退回时不会误判）。
+    链路本地查号台的查询；为 False 时条数与 0.3.0 相同（旧版程序按条数核对，退回时不会误判）。
     """
     if not device or not DEVICE_RE.match(device):
         raise KillswitchError("device_bad", device=device)
@@ -1003,9 +1020,9 @@ def render_rules(device, allow_ips, dns_block=False):
         "pass  out quick on lo0 no state",
         "pass  out quick on " + device,
         "pass  out quick inet proto udp from any port 68 to any port 67",
-        "pass  out quick inet to <ks_lan>",
+        LAN_PASS,
         "pass  out quick inet to <ks_allow>",
-        "pass  out quick inet6 to <ks_v6_ok>",
+        "pass  out quick inet6 to <ks_v6_ok> no state",   # 理由同 LAN_PASS
         "block drop out quick inet all",
         "block drop out quick inet6 all",
         "",
@@ -1013,7 +1030,7 @@ def render_rules(device, allow_ips, dns_block=False):
     if dns_block:
         # 放在“经 TUN 放行”和 DHCP 放行之后：发往 Clash 的查询与 DHCP 不受影响；放在“放行内网”之前：内网查号台被拦。
         # block return 让发起方立刻收到拒绝（TCP 复位 / ICMP 不可达），不必等超时。
-        at = lines.index("pass  out quick inet to <ks_lan>")
+        at = lines.index(LAN_PASS)
         lines[at:at] = [
             "block return out quick inet proto { udp tcp } from any to <ks_lan> port 53",
             "block return out quick inet6 proto { udp tcp } from any to <ks_v6_ok> port 53",
@@ -1041,7 +1058,7 @@ def validate_dns_servers(raw_list, allow_ips):
         if str(addr) not in servers:
             servers.append(str(addr))
     if not servers:
-        raise KillswitchError("dns_servers_empty")
+        raise KillswitchError("dns_servers_empty", max=DNS_SERVERS_MAX, cmd=ROOT_CMD)
     if len(servers) > DNS_SERVERS_MAX:
         raise KillswitchError("dns_servers_too_many", max=DNS_SERVERS_MAX)
     return servers
@@ -2124,6 +2141,10 @@ def check_rules(allow):
     have_block = any(ln.startswith("block return") and "port = 53" in ln for ln in lines)
     if want_block != have_block:
         problems.append(("dns_rules_mismatch", "dns block in anchor {}, wanted {}".format(have_block, want_block)))
+    # 0.4.1 及以前的内网放行规则条数相同、写法不同，只核条数查不出来：不核内容的话，开着开关升级后锚点里一直是旧规则，
+    # 局域网设备仍连不进来。整行缺失由上面的条数核对负责，这里不重复报。
+    if any(ln.startswith("pass ") and "<ks_lan>" in ln and not ln.rstrip().endswith(" no state") for ln in lines):
+        problems.append(("lan_rules_outdated", ""))
     table = allow_table_count()
     if table != len(allow.get("ips", [])):
         problems.append(("table_count_mismatch", "table {}, list {}".format(table, len(allow.get("ips", [])))))
@@ -2408,9 +2429,18 @@ def cmd_off():
     ensure_state_dir()
     lock = acquire_user_lock()
     try:
-        _off()
+        flushed = _off()
+        # 放锁之前取好：放锁后自检可能刚好恢复完并删掉记录，提示里就没有命令了
+        dns_left = KillswitchError("off_dns", cmds=dns_manual_commands()) if os.path.exists(DNS_ORIG_PATH) else None
     finally:
         lock.release()
+    # 没清干净时不能说“恢复原状”：用户和安装脚本都靠这句话和退出码判断电脑能不能直接上网。意图已是 off，自检会接着清
+    if not flushed:
+        if dns_left is not None:
+            print(dns_left.text(), file=sys.stderr)
+        raise KillswitchError("off_flush", anchor=ANCHOR)
+    if dns_left is not None:
+        raise dns_left
     print(msg("off_done"))
     return 0
 
@@ -2849,7 +2879,7 @@ def cmd_dns_guard_off():
 
 def cmd_rollback():
     """rollback（方案 §5.1 I）：先关查号码保护、恢复查号台，再把安装目录里的 .prev 原子换成正式程序，重启守护进程。
-    任何前置条件不满足都不做改动。拦截行已撤时锚点规则与旧版逐字相同，旧版按条数核对不会误判。"""
+    任何前置条件不满足都不做改动。拦截行已撤时锚点规则条数与旧版相同，旧版按条数核对不会误判。"""
     ensure_state_dir()
     prev = read_bytes(PREV_PATH)
     if prev is None:

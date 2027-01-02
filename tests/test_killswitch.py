@@ -12,6 +12,7 @@ import json
 import ipaddress
 import importlib.util
 import os
+import subprocess
 import tempfile
 import types
 import unittest
@@ -313,6 +314,11 @@ class U5Render(unittest.TestCase):
         # 回环必须不建状态，否则连本机 Clash 代理端口超时（2026-12-12 实测）
         self.assertIn("pass  out quick on lo0 no state", lines)
         self.assertNotIn("pass  out quick on lo0", lines)
+        # 内网两条同样不建状态，否则别的设备连不进本机（方案 fix-killswitch-lan-inbound.md）
+        self.assertIn("pass  out quick inet to <ks_lan> no state", lines)
+        self.assertIn("pass  out quick inet6 to <ks_v6_ok> no state", lines)
+        self.assertNotIn("pass  out quick inet to <ks_lan>", lines)
+        self.assertNotIn("pass  out quick inet6 to <ks_v6_ok>", lines)
         self.assertEqual(lines[-2:], ["block drop out quick inet all", "block drop out quick inet6 all"])
 
     def test_bad_device(self):
@@ -451,6 +457,16 @@ class L2ListCommand(unittest.TestCase):
         rc, out = self.run_list(None)
         self.assertEqual(rc, 0)
         self.assertIn("未安装", out)
+        self.assertIn("agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files", out)
+
+    def test_not_installed_status_en(self):
+        import contextlib
+        buf = io.StringIO()
+        with mock.patch.object(self.ck, "STATUS_PATH", "/nonexistent/status"), \
+                mock.patch.object(self.ck, "LANG", "en"), contextlib.redirect_stdout(buf):
+            self.assertEqual(self.ck.main(["status"]), 0)
+        self.assertIn("not installed", buf.getvalue())
+        self.assertIn("agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files", buf.getvalue())
 
 
 # ———————————————————————— R11 接管 0.1.0 旧装（方案 feature-agent-rename.md §8 R11）————————————————————————
@@ -648,10 +664,33 @@ class D1Render(unittest.TestCase):
         b4 = lines.index("block return out quick inet proto { udp tcp } from any to <ks_lan> port 53")
         b6 = lines.index("block return out quick inet6 proto { udp tcp } from any to <ks_v6_ok> port 53")
         self.assertEqual(b6, b4 + 1)
-        self.assertEqual(lines.index("pass  out quick inet to <ks_lan>"), b6 + 1)       # 在放行内网之前
+        self.assertEqual(lines.index(ks.LAN_PASS), b6 + 1)       # 在放行内网之前
         self.assertLess(lines.index("pass  out quick on utun1024"), b4)                  # 经 TUN 的在前
         self.assertLess(lines.index("pass  out quick inet proto udp from any port 68 to any port 67"), b4)   # DHCP 在前
         self.assertEqual(len(lines), len(ks.render_rules("utun1024", ["198.51.100.87"]).splitlines()) + 2)
+
+
+@unittest.skipUnless(os.path.exists(ks.PFCTL), "needs macOS pfctl")
+class D1PfctlParse(unittest.TestCase):
+    """用真实 pfctl 只解析、不装载（-n，不需要 root），核生成的规则在系统里是什么意思。"""
+
+    def parse(self, text):
+        r = subprocess.run([ks.PFCTL, "-o", "none", "-vnf", "-"], input=text.encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        return [ln for ln in r.stdout.decode().splitlines() if ln.startswith(("pass ", "block "))]
+
+    def test_lan_pass_is_stateless(self):
+        for dns_block, count in ((False, 9), (True, 13)):
+            text = ks.render_rules("utun1024", ["198.51.100.87"], dns_block=dns_block)
+            rules = self.parse(text)
+            self.assertEqual(len(rules), count)
+            self.assertIn("pass out quick inet from any to <ks_lan> no state", [ln.rstrip() for ln in rules])
+            self.assertIn("pass out quick inet6 from any to <ks_v6_ok> no state", [ln.rstrip() for ln in rules])
+            # 旧写法条数相同（旧版只按条数核对，退回后不误报），但会被补成只认首包的有状态规则
+            old = self.parse(text.replace("<ks_lan> no state", "<ks_lan>"))
+            self.assertEqual(len(old), count)
+            self.assertIn("pass out quick inet from any to <ks_lan> flags S/SA keep state", [ln.rstrip() for ln in old])
 
 
 class D2ValidateServers(unittest.TestCase):
@@ -1014,6 +1053,21 @@ class D7Activate(DnsCase):
         self.assertTrue(self.mac.has_block())
         self.assertEqual(self.mac.services["Wi-Fi"], self.SERVERS)
 
+    def test_cmd_off_reports_flush_failure(self):
+        real = ks.run
+
+        def flush_fails(cmd, *args, **kw):
+            return (1, "pfctl: busy") if "-F" in cmd else real(cmd, *args, **kw)
+        with mock.patch.object(ks, "run", flush_fails), self.assertRaises(ks.KillswitchError) as cm:
+            ks.cmd_off()
+        self.assertEqual(cm.exception.code, "off_flush")
+        self.assertIn("pfctl -a " + ks.ANCHOR, cm.exception.text())
+        self.assertEqual(ks.read_intent(), "off")           # 意图已改，自检会接着清
+        with mock.patch.object(ks, "anchor_rule_lines", lambda: ["block drop out quick inet all"]), \
+                self.assertRaises(ks.KillswitchError):      # 命令说成功、规则还在，也算没清掉
+            ks.cmd_off()
+        self.assertEqual(ks.cmd_off(), 0)
+
     def test_cmd_on_clash_bad_disables(self):
         self.cfg()
         ks.scan_clash_child = lambda: {"nodes": [], "excludes": [], "dns_bad": ["nameserver: 10.0.0.0"], "error": ""}
@@ -1072,6 +1126,49 @@ class D9FollowExternal(DnsCase):
         self.assertEqual(ks.cmd_config(["dns-guard", "on", "203.0.113.99"]), 0)
         self.assertEqual(self.orig(), {"Wi-Fi": [], "USB LAN": ["192.0.2.1"]})   # 旧地址没被当成原值
         self.assertEqual(self.mac.services["Wi-Fi"], ["203.0.113.99"])
+
+
+class LanRulesOutdated(DnsCase):
+    """开着开关从 0.4.1 升级：锚点里是条数相同的旧规则，自检要能换成新的（fix-killswitch-lan-inbound.md §5.2 B）。"""
+    NEW = "pass out quick inet to <ks_lan> no state"
+    OLD = "pass out quick inet from any to <ks_lan> flags S/SA keep state"
+
+    def problems(self):
+        return [p[0] for p in ks.check_rules(ks.load_allow())[0]]
+
+    def test_only_old_rule_reported(self):
+        self.assertNotIn("lan_rules_outdated", self.problems())
+        self.mac.anchor[self.mac.anchor.index(self.NEW)] = self.OLD
+        self.assertEqual(self.problems(), ["lan_rules_outdated"])
+        self.mac.anchor = []                              # 整行缺失只由条数核对报
+        self.assertEqual(self.problems(), ["rule_count_mismatch"])
+
+    def test_selfcheck_replaces_old_rule_once(self):
+        self.mac.anchor[self.mac.anchor.index(self.NEW)] = self.OLD
+        ks.cmd_selfcheck()
+        self.assertIn(self.NEW, self.mac.anchor)
+        self.assertNotIn(self.OLD, self.mac.anchor)
+        self.assertEqual(ks.read_status()["result"], "repaired")
+        ks.cmd_selfcheck()
+        self.assertEqual(ks.read_status()["result"], "ok")
+        self.assertEqual(len([ln for ln in self.logs if "lan_rules_outdated" in ln]), 1)
+
+    def test_dns_block_lines_not_mistaken(self):
+        self.assertEqual(ks.cmd_config(["dns-guard", "on"] + self.SERVERS), 0)
+        self.assertTrue(self.mac.has_block())
+        self.assertNotIn("lan_rules_outdated", self.problems())
+
+
+class DnsServersEmpty(DnsCase):
+    def test_first_on_shows_full_command(self):
+        for lang in ("en", "zh"):
+            with mock.patch.object(ks, "LANG", lang):
+                with self.assertRaises(ks.KillswitchError) as cm:
+                    ks.validate_dns_servers([], [])
+                text = cm.exception.text()                # str() 固定是英文，按当前语言显示的是 text()
+                self.assertIn("sudo {} config dns-guard on 1.1.1.1".format(ks.ROOT_CMD), text)
+                self.assertNotIn("{", text)
+                self.assertEqual("第一次打开" in text, lang == "zh")
 
 
 class D10BlockResidue(DnsCase):
@@ -1143,7 +1240,11 @@ class D12RestoreFailure(DnsCase):
         self.mac.set_fail.add("USB LAN")
 
     def test_off_keeps_orig(self):
-        ks.cmd_off()
+        with self.assertRaises(ks.KillswitchError) as cm:   # 没全部恢复，不能说“恢复原状”
+            ks.cmd_off()
+        self.assertEqual(cm.exception.code, "off_dns")
+        self.assertIn("USB LAN", cm.exception.text())       # 给出手工恢复命令
+        self.assertEqual(ks.read_intent(), "off")
         self.assertTrue(os.path.exists(ks.DNS_ORIG_PATH))
         self.assertEqual(self.mac.services["Wi-Fi"], [])
         self.assertEqual(self.dg()["problem"], "restore_pending")

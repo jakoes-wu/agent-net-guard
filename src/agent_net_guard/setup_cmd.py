@@ -15,6 +15,7 @@
 import argparse
 import hashlib
 import os
+import pwd
 import shlex
 import shutil
 import sys
@@ -108,38 +109,87 @@ MSGS = {
                      "delete the directory.",
                      "0.1.0 的包装目录 {d} 仍在 PATH 里，请从 shell 启动文件里删掉它，并删除该目录。"),
     "ks_out": ("Exported to {d}:", "已导出到 {d}："),
-    "ks_steps": ("Install (or upgrade) the killswitch in a clean shell. Enter the commands step by step, not all at once:\n"
-                 "  /bin/zsh -f\n"
-                 "  /usr/bin/sudo -v\n"
-                 "  SRC={d}\n"
-                 "  STG={stg}\n"
-                 "  /usr/bin/sudo /bin/rm -rf $STG\n"
-                 "  /usr/bin/sudo /bin/mkdir -m 755 $STG\n"
-                 "  for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.plist; do\n"
-                 "    /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null\n"
-                 "  done\n"
-                 "  /usr/bin/sudo /bin/chmod -N $STG/*\n"
-                 "  /usr/bin/shasum -a 256 $STG/*        # must match the hashes above\n"
-                 "  /usr/bin/sudo /bin/sh $STG/install-root.sh\n"
-                 "  /usr/bin/sudo {cmd} config set-clash-user <your user name>\n"
-                 "  /usr/bin/sudo {cmd} reload\n"
-                 "  /usr/bin/sudo {cmd} on               # optional: turn the killswitch on",
-                 "在干净的终端里安装（或升级）断网开关，逐步输入，不要整段一次性粘贴：\n"
-                 "  /bin/zsh -f\n"
-                 "  /usr/bin/sudo -v\n"
-                 "  SRC={d}\n"
-                 "  STG={stg}\n"
-                 "  /usr/bin/sudo /bin/rm -rf $STG\n"
-                 "  /usr/bin/sudo /bin/mkdir -m 755 $STG\n"
-                 "  for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.plist; do\n"
-                 "    /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null\n"
-                 "  done\n"
-                 "  /usr/bin/sudo /bin/chmod -N $STG/*\n"
-                 "  /usr/bin/shasum -a 256 $STG/*        # 须与上面的哈希一致\n"
-                 "  /usr/bin/sudo /bin/sh $STG/install-root.sh\n"
-                 "  /usr/bin/sudo {cmd} config set-clash-user <你的用户名>\n"
-                 "  /usr/bin/sudo {cmd} reload\n"
-                 "  /usr/bin/sudo {cmd} on               # 可选：打开断网开关"),
+    # 命令行里不带 # 说明：zsh -f 的交互模式不认注释，会把说明当成参数。sudo -v、reload 会等键盘输入，zsh -f 之后的行留在
+    # 原来的 shell 里，所以这三条各自独占一步，不要与别的命令合并。
+    "ks_steps": ("Install (or upgrade) the killswitch. Paste one numbered step at a time and wait for it to finish: lines pasted\n"
+                 "after a command that asks for input are lost. You need the command line tools (xcode-select --install) and\n"
+                 "Clash Verge Rev with TUN turned on.\n"
+                 "\n"
+                 "1. Open a clean shell:\n"
+                 "     /bin/zsh -f\n"
+                 "\n"
+                 "2. Enter your password once:\n"
+                 "     /usr/bin/sudo -v\n"
+                 "\n"
+                 "3. Copy the files to a root-owned staging directory:\n"
+                 "     /usr/bin/sudo /bin/mkdir -p -m 755 /usr/local/libexec\n"
+                 "     SRC={d}\n"
+                 "     STG={stg}\n"
+                 "     /usr/bin/sudo /bin/rm -rf $STG\n"
+                 "     /usr/bin/sudo /bin/mkdir -m 755 $STG\n"
+                 "     for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.plist; do\n"
+                 "       /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null\n"
+                 "     done\n"
+                 "     /usr/bin/sudo /bin/chmod -N $STG/*\n"
+                 "\n"
+                 "4. Compare the hashes with the ones printed above. If any differs, stop here:\n"
+                 "     /usr/bin/shasum -a 256 $STG/*\n"
+                 "\n"
+                 "5. Install. It worked only if you see \"Installed\". When upgrading, run this command, then type exit and skip\n"
+                 "   the remaining steps; a killswitch that is on switches to the new rules by itself in about 10 seconds:\n"
+                 "     /usr/bin/sudo /bin/sh $STG/install-root.sh\n"
+                 "\n"
+                 "6. First install only: say whose Clash Verge Rev to read:\n"
+                 "     /usr/bin/sudo {cmd} config set-clash-user {user}\n"
+                 "\n"
+                 "7. Build the allow list, check it, then type yes:\n"
+                 "     /usr/bin/sudo {cmd} reload\n"
+                 "\n"
+                 "8. Optional: turn the killswitch on:\n"
+                 "     /usr/bin/sudo {cmd} on\n"
+                 "\n"
+                 "9. Check the result and leave the clean shell:\n"
+                 "     clash-killswitch status\n"
+                 "     exit",
+                 "安装（或升级）断网开关。每次只粘贴一个编号里的命令，等它跑完再贴下一个：会等您输入的命令，后面一起贴进去的行会丢。\n"
+                 "要先装好命令行工具（xcode-select --install），Clash Verge Rev 已打开 TUN。\n"
+                 "\n"
+                 "1. 开一个干净的终端环境：\n"
+                 "     /bin/zsh -f\n"
+                 "\n"
+                 "2. 输一次开机密码：\n"
+                 "     /usr/bin/sudo -v\n"
+                 "\n"
+                 "3. 把文件放进 root 所有的暂存目录：\n"
+                 "     /usr/bin/sudo /bin/mkdir -p -m 755 /usr/local/libexec\n"
+                 "     SRC={d}\n"
+                 "     STG={stg}\n"
+                 "     /usr/bin/sudo /bin/rm -rf $STG\n"
+                 "     /usr/bin/sudo /bin/mkdir -m 755 $STG\n"
+                 "     for f in install-root.sh killswitch-root io.github.jakoes-wu.clash-killswitch.plist; do\n"
+                 "       /bin/cat $SRC/$f | /usr/bin/sudo /usr/bin/tee $STG/$f > /dev/null\n"
+                 "     done\n"
+                 "     /usr/bin/sudo /bin/chmod -N $STG/*\n"
+                 "\n"
+                 "4. 与上面打印的哈希逐个比对，有一个对不上就停在这里：\n"
+                 "     /usr/bin/shasum -a 256 $STG/*\n"
+                 "\n"
+                 "5. 安装。看到“已安装”才算装好。升级的，跑完下面这条、看到“已安装”后输入 exit 退出，后面几步不用做；断网开关\n"
+                 "   原来开着的，约 10 秒后自动换上新规则：\n"
+                 "     /usr/bin/sudo /bin/sh $STG/install-root.sh\n"
+                 "\n"
+                 "6. 只在首次安装时做，指定读取哪个用户的 Clash Verge Rev：\n"
+                 "     /usr/bin/sudo {cmd} config set-clash-user {user}\n"
+                 "\n"
+                 "7. 生成放行名单，核对后输入 yes：\n"
+                 "     /usr/bin/sudo {cmd} reload\n"
+                 "\n"
+                 "8. 可选，打开断网开关：\n"
+                 "     /usr/bin/sudo {cmd} on\n"
+                 "\n"
+                 "9. 核对状态，退出干净的终端环境：\n"
+                 "     clash-killswitch status\n"
+                 "     exit"),
     "lang_show": ("Language: {lang} (from {src})", "语言：{lang}（来自 {src}）"),
     "lang_src_env": ("environment variable {var}", "环境变量 {var}"),
     "lang_src_file": ("file {path}", "文件 {path}"),
@@ -339,7 +389,8 @@ def cmd_killswitch_files(args):
         print("  {}  {}".format(sha256(dest), dest))
     print()
     # 路径带空格时 SRC= 一行要加引号；shlex.quote 对普通路径原样返回
-    print(msg("ks_steps", d=shlex.quote(out), stg=STAGING, cmd=ROOT_CMD))
+    print(msg("ks_steps", d=shlex.quote(out), stg=STAGING, cmd=ROOT_CMD,
+              user=shlex.quote(pwd.getpwuid(os.getuid()).pw_name)))
     return 0
 
 

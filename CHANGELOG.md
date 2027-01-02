@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-01
+
+### Fixed
+
+- With the killswitch on, other devices on the local network can connect to this Mac again (SSH, file sharing and so
+  on). The rule for local addresses only matched connections this Mac started, so its replies to incoming
+  connections were dropped and the other side timed out. What is blocked towards the internet does not change.
+- A killswitch that is on during the upgrade switches to the new rules by itself: the self-check now also looks at
+  how the local network rule is written, not only at the number of rules.
+- The install steps printed by `killswitch-files` work on a Mac that never had `/usr/local/libexec`, have your user
+  name filled in, carry no trailing comments (a clean `zsh -f` passes them on as arguments), and are split into
+  numbered steps to paste one at a time.
+- `killswitch-root off` no longer says "the network is back to normal" when the blocking rules could not be removed or
+  the DNS servers were not all restored. It now says what is left, how to fix it, and exits with 1.
+
+### Changed
+
+- `config dns-guard on` without an address, the first time, now shows a complete command to copy.
+- `clash-killswitch status` without the killswitch says that it is optional and how to install it.
+
 ## [0.4.1] - 2026-12-30
 
 ### Changed

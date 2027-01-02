@@ -16,7 +16,7 @@ import sys
 import time
 import unicodedata
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 STATUS_PATH = "/var/run/clash-killswitch.status"
 ROOT_CMD = "/usr/local/libexec/clash-killswitch/killswitch-root"
@@ -66,7 +66,12 @@ list 列出放行名单的每个地址、来源与说明（只读，不需要 su
 """),
     "bad_args": ("clash-killswitch: only status and list are supported, see -h",
                  "clash-killswitch：只支持 status、list，见 -h"),
-    "not_installed": ("The killswitch is not installed (no {path}).", "整机断网开关未安装（没有 {path}）。"),
+    "not_installed": ("The killswitch is not installed (no {path}). It is optional: the guarded programs are checked "
+                      "without it.\nTo install it, run this and follow the printed steps:\n"
+                      "  agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files",
+                      "整机断网开关未安装（没有 {path}）。它是可选项，不影响受守护程序的检查。\n"
+                      "要装请运行下面这条，再照打印的步骤做：\n"
+                      "  agent-net-guard-setup killswitch-files --out ~/clash-killswitch-files"),
     "unreadable": ("Cannot parse the status file: {err}", "状态文件读不懂：{err}"),
     "unknown": ("unknown", "未知"),
     "paren": (" ({v})", "（{v}）"),
@@ -136,6 +141,8 @@ list 列出放行名单的每个地址、来源与说明（只读，不需要 su
                              "探针包未被锚点规则计数（锚点可能未被求值）"),
     "ks.dns_rules_mismatch": ("the DNS block rules do not match the DNS guard state",
                               "查号码拦截规则与查号码保护的状态不符"),
+    "ks.lan_rules_outdated": ("the local network rules are from an older version, so other devices cannot connect in",
+                              "内网放行还是旧版规则，别的设备连不进本机"),
     "ks.read_failed": ("read failed", "读取失败"),
     # 查号码保护（状态文件 dns_guard 字段，方案 feature-dns-guard.md §5.2）
     "line_dns": ("DNS guard: {v}", "查号码保护：{v}"),
